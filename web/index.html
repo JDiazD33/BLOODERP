@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>El Grifo · ERP en Blood</title>
+  <meta name="description" content="ERP local para estación de servicio. Hecho en Blood.">
+  <meta name="theme-color" content="#0a0a0a">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/openmono-regular-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <a class="skip" href="#view">Saltar al contenido</a>
+  <div class="app">
+    <aside class="sidebar" id="sidebar" aria-label="Navegación principal">
+      <a class="brand" id="brandLink" href="#ventas" aria-label="El Grifo, ir al inicio">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 1024 1024"><path d="M 494.75 307.37 A 20.0 20.0 0 0 1 529.25 307.37 L 648.24 509.99 A 158.0 158.0 0 1 1 375.76 509.99 Z" fill="currentColor"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">EL GRIFO</span>
+          <span class="brand-sub">ERP · BLOOD</span>
+        </span>
+      </a>
+
+      <div class="role-switch" role="group" aria-label="Perfil de usuario">
+        <button class="role-btn" type="button" data-action="role" data-role="operador" aria-pressed="true">
+          <span>Operador</span>
+          <small>Despacho rápido</small>
+        </button>
+        <button class="role-btn" type="button" data-action="role" data-role="admin" aria-pressed="false">
+          <span>Admin</span>
+          <small>Gestión</small>
+        </button>
+      </div>
+
+      <nav class="nav" aria-label="Secciones">
+        <a class="nav-item" href="#panel" data-nav="panel">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>Panel</span>
+        </a>
+        <a class="nav-item" href="#ventas" data-nav="ventas">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2V3z"/><path d="M9 8h6M9 12h6M9 16h3"/></svg>
+          <span data-nav-label="ventas">Despacho</span>
+        </a>
+        <a class="nav-item" href="#tanques" data-nav="tanques">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V7a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v14"/><path d="M2.5 21h15"/><path d="M8 8h4M8 12h4"/><path d="M16 10h2.5a2 2 0 0 1 2 2v5a1.5 1.5 0 0 0 3 0V9l-3-3"/></svg>
+          <span>Tanques</span>
+        </a>
+        <a class="nav-item" href="#productos" data-nav="productos">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.6 13.4 12.4 21.6a2 2 0 0 1-2.8 0l-7.2-7.2A2 2 0 0 1 2 13V4a2 2 0 0 1 2-2h9a2 2 0 0 1 1.4.6l6.2 6.2a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>
+          <span>Combustibles</span>
+        </a>
+        <a class="nav-item" href="#turnos" data-nav="turnos">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 12h.01M18 12h.01"/></svg>
+          <span>Turnos y caja</span>
+        </a>
+        <a class="nav-item" href="#clientes" data-nav="clientes">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Clientes</span>
+        </a>
+        <a class="nav-item" href="#reportes" data-nav="reportes">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg>
+          <span>Reportes</span>
+        </a>
+      </nav>
+
+      <div class="side-foot">
+        <div class="side-shift" id="sideShift"></div>
+        <button class="side-assist" type="button" data-action="toggle-chat">
+          <span class="side-assist-dot" aria-hidden="true"></span>
+          <span>Preguntar a Gotita</span>
+        </button>
+        <p class="side-note">Datos locales en <code>grifo.db</code></p>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" type="button" data-action="toggle-menu" aria-label="Abrir menú" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <p class="crumbs"><span>El Grifo</span><i>/</i><strong id="crumb">Panel</strong></p>
+        <div class="top-right">
+          <span class="live"><span class="live-dot" aria-hidden="true"></span>EN VIVO</span>
+          <span class="clock" id="clock" aria-label="Hora de Perú"></span>
+        </div>
+      </header>
+      <main id="view" class="view" tabindex="-1">
+        <div class="loading">
+          <span class="loading-drop" aria-hidden="true"></span>
+          <p>Cargando el grifo…</p>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div class="mascot-wrap" id="mascotWrap">
+    <button class="mascot-bubble" type="button" data-action="toggle-chat" id="mascotBubble">¿Te doy una mano?</button>
+    <button class="mascot" type="button" id="mascotBtn" data-action="toggle-chat" aria-label="Abrir asistente Gotita" aria-expanded="false" aria-controls="chat">
+      <svg class="mascot-svg" viewBox="0 0 200 220" aria-hidden="true">
+        <defs>
+          <linearGradient id="dropGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#ff4d63"/>
+            <stop offset="0.55" stop-color="#dc1f3a"/>
+            <stop offset="1" stop-color="#8f0f22"/>
+          </linearGradient>
+          <radialGradient id="dropShine" cx="0.35" cy="0.3" r="0.55">
+            <stop offset="0" stop-color="#ffffff" stop-opacity="0.6"/>
+            <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <path class="drop-body" d="M100 10 C 132 62 168 110 168 150 A 68 68 0 1 1 32 150 C 32 110 68 62 100 10 Z" fill="url(#dropGrad)"/>
+        <ellipse cx="70" cy="122" rx="24" ry="36" fill="url(#dropShine)" transform="rotate(-18 70 122)"/>
+        <g class="eye eye-l"><ellipse cx="76" cy="148" rx="17" ry="20" fill="#fff3ec"/><circle class="pupil" cx="80" cy="152" r="8.5" fill="#0a0a0a"/><circle cx="72" cy="141" r="4" fill="#ff93ae"/></g>
+        <g class="eye eye-r"><ellipse cx="126" cy="148" rx="17" ry="20" fill="#fff3ec"/><circle class="pupil" cx="130" cy="152" r="8.5" fill="#0a0a0a"/><circle cx="122" cy="141" r="4" fill="#ff93ae"/></g>
+        <ellipse cx="54" cy="172" rx="9" ry="6" fill="#ff93ae" opacity="0.55"/>
+        <ellipse cx="146" cy="172" rx="9" ry="6" fill="#ff93ae" opacity="0.55"/>
+        <path class="mascot-mouth" d="M88 178 Q101 191 114 178" fill="none" stroke="#0a0a0a" stroke-width="5" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </div>
+
+  <aside class="chat" id="chat" hidden aria-label="Asistente Gotita">
+    <header class="chat-head">
+      <span class="chat-avatar" aria-hidden="true">
+        <svg viewBox="0 0 200 220"><path d="M100 10 C 132 62 168 110 168 150 A 68 68 0 1 1 32 150 C 32 110 68 62 100 10 Z" fill="#dc1f3a"/><circle cx="76" cy="148" r="14" fill="#fff3ec"/><circle cx="80" cy="152" r="7" fill="#0a0a0a"/><circle cx="126" cy="148" r="14" fill="#fff3ec"/><circle cx="130" cy="152" r="7" fill="#0a0a0a"/></svg>
+      </span>
+      <div class="chat-title">
+        <strong>Gotita</strong>
+        <span>Asistente · modo demo local</span>
+      </div>
+      <button class="icon-btn" type="button" data-action="toggle-chat" aria-label="Cerrar asistente">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div class="chat-log" id="chatLog" role="log" aria-live="polite"></div>
+    <div class="chat-suggest" id="chatSuggest"></div>
+    <form class="chat-form" data-form="assistant" autocomplete="off">
+      <label class="sr-only" for="chatInput">Escribe tu pregunta</label>
+      <input id="chatInput" name="message" type="text" placeholder="¿Cómo están los tanques?" maxlength="300" data-filter="chat" autocomplete="off">
+      <button type="submit" class="chat-send" aria-label="Enviar mensaje">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+      </button>
+    </form>
+  </aside>
+
+  <div id="modal-root"></div>
+  <div class="toasts" id="toast" role="status" aria-live="polite"></div>
+  <div class="scrim" id="scrim" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

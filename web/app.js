@@ -1,0 +1,2153 @@
+(() => {
+  'use strict';
+
+  /* ---------- helpers ---------- */
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const nfMoney = new Intl.NumberFormat('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const nfInt = new Intl.NumberFormat('es-PE', { maximumFractionDigits: 0 });
+  const money = (cents) => 'S/ ' + nfMoney.format((Number(cents) || 0) / 100);
+  const moneyShort = (cents) => {
+    const v = (Number(cents) || 0) / 100;
+    if (v >= 1000) return 'S/ ' + (v / 1000).toLocaleString('es-PE', { maximumFractionDigits: 1 }) + 'k';
+    return 'S/ ' + nfInt.format(v);
+  };
+  const signedMoney = (cents) => (cents < 0 ? '−' + money(-cents) : (cents > 0 ? '+' + money(cents) : money(0)));
+  const qty = (centi, unit) => nfMoney.format((Number(centi) || 0) / 100) + ' ' + esc(unit || '');
+  const qtyShort = (centi, unit) => nfInt.format(Math.round((Number(centi) || 0) / 100)) + ' ' + esc(unit || '');
+  const pctOf = (a, b) => (b > 0 ? Math.max(0, Math.min(100, Math.round((a * 100) / b))) : 0);
+  const levelOf = (p) => (p.capacity_centi > 0 ? Math.max(0, Math.min(100, (p.stock_centi * 100) / p.capacity_centi)) : 0);
+  const oneLine = (s, max = 42) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
+
+  const dtFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'America/Lima', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+  const timeFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit', hour12: false });
+  const clockFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'America/Lima', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const dateLongFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'America/Lima', weekday: 'long', day: 'numeric', month: 'long' });
+  const dayKeyFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Lima', year: 'numeric', month: '2-digit', day: '2-digit' });
+  const wdShortFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'UTC', weekday: 'short' });
+
+  const parseDate = (iso) => { if (!iso) return null; const d = new Date(iso); return Number.isNaN(d.getTime()) ? null : d; };
+  const fmtTime = (iso) => { const d = parseDate(iso); return d ? timeFmt.format(d) : '—'; };
+  const fmtDT = (iso) => { const d = parseDate(iso); return d ? dtFmt.format(d) : '—'; };
+  const dayKey = (date) => dayKeyFmt.format(date);
+  const wdShort = (key) => { try { return wdShortFmt.format(new Date(key + 'T12:00:00Z')).replace('.', '').toUpperCase(); } catch { return key.slice(5); } };
+  const dateLong = (date = new Date()) => { const s = dateLongFmt.format(date); return s.charAt(0).toUpperCase() + s.slice(1); };
+
+  const parseMoney = (raw) => {
+    if (raw === null || raw === undefined) return NaN;
+    const s = String(raw).replace(/S\//gi, '').replace(/\s/g, '').replace(',', '.');
+    if (s === '' || !/^-?\d+(\.\d*)?$/.test(s)) return NaN;
+    return Math.round(Number(s) * 100);
+  };
+  const parseQty = (raw) => {
+    const s = String(raw ?? '').trim().replace(',', '.');
+    if (s === '' || !/^-?\d+(\.\d*)?$/.test(s)) return NaN;
+    return Math.round(Number(s) * 100);
+  };
+
+  /* ---------- input filters & validators (server re-validates) ---------- */
+  const MAX_MONEY_CENTS = 10000000;
+  const MAX_CASH_CENTS = 100000000;
+  const hasLetter = (s) => /[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]/.test(String(s || ''));
+  const validPlate = (s) => /^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(String(s || ''));
+  const validDocument = (s) => /^(\d{8}|\d{11})$/.test(String(s || ''));
+  const validName = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 80 && hasLetter(t); };
+  const validOperator = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 60 && hasLetter(t); };
+  const validSupplier = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 80 && hasLetter(t); };
+  const FILTERS = {
+    decimal(v) {
+      let s = String(v ?? '').replace(/,/g, '.').replace(/[^\d.]/g, '');
+      const dot = s.indexOf('.');
+      let intPart = dot >= 0 ? s.slice(0, dot) : s;
+      let decPart = dot >= 0 ? s.slice(dot + 1).replace(/\./g, '').slice(0, 2) : '';
+      intPart = intPart.replace(/^0+(?=\d)/, '').slice(0, 6);
+      if (intPart === '' && dot >= 0) intPart = '0';
+      return dot >= 0 ? `${intPart}.${decPart}` : intPart;
+    },
+    plate(v) {
+      const s = String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      return s.length > 3 ? `${s.slice(0, 3)}-${s.slice(3)}` : s;
+    },
+    document(v) {
+      return String(v ?? '').replace(/\D/g, '').slice(0, 11);
+    },
+    name(v) {
+      return String(v ?? '').replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ .&'-]/g, '').replace(/\s{2,}/g, ' ').slice(0, 80);
+    },
+    supplier(v) {
+      return String(v ?? '').replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 .\-·/#°°,&()]/g, '').replace(/\s{2,}/g, ' ').slice(0, 80);
+    },
+    chat(v) {
+      return String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
+    },
+  };
+  function applyFilter(input) {
+    if (!(input instanceof HTMLInputElement)) return;
+    const fn = FILTERS[input.dataset.filter || ''];
+    if (!fn) return;
+    const next = fn(input.value);
+    if (next !== input.value) input.value = next;
+  }
+  function setInvalid(el, bad) {
+    if (!el) return;
+    el.classList.toggle('is-invalid', !!bad);
+    if (bad) el.setAttribute('aria-invalid', 'true'); else el.removeAttribute('aria-invalid');
+  }
+
+  const PAYMENTS = [['tarjeta', 'Tarjeta'], ['efectivo', 'Efectivo'], ['yape', 'Yape'], ['plin', 'Plin'], ['credito', 'Crédito']];
+  const OPERATOR_PAYMENTS = [['efectivo', 'Efectivo'], ['tarjeta', 'Tarjeta']];
+  const PAY_LABEL = Object.fromEntries(PAYMENTS);
+  const payLabel = (m) => PAY_LABEL[m] || m || 'Otro';
+  const TONE = { red: 'tone-red', pink: 'tone-pink', yellow: 'tone-yellow', lav: 'tone-lav', cream: 'tone-cream', green: 'tone-green' };
+  const toneOf = (color) => TONE[color] || 'tone-red';
+  const ROUTES = {
+    panel: { crumb: 'Panel' },
+    ventas: { crumb: 'Ventas' },
+    tanques: { crumb: 'Tanques' },
+    productos: { crumb: 'Combustibles' },
+    turnos: { crumb: 'Turnos y caja' },
+    clientes: { crumb: 'Clientes' },
+    reportes: { crumb: 'Reportes' },
+  };
+  const ROLES = {
+    operador: { label: 'Operador', home: 'ventas', routes: ['ventas', 'tanques'] },
+    admin: { label: 'Administrador', home: 'panel', routes: ['panel', 'ventas', 'tanques', 'productos', 'turnos', 'clientes', 'reportes'] },
+  };
+  const loadRole = () => {
+    try {
+      const saved = localStorage.getItem('grifo_role');
+      return ROLES[saved] ? saved : 'operador';
+    } catch { return 'operador'; }
+  };
+
+  const ICONS = {
+    drop: { vb: '0 0 200 220', fill: true, body: '<path d="M100 10 C 132 62 168 110 168 150 A 68 68 0 1 1 32 150 C 32 110 68 62 100 10 Z" fill="currentColor"/>' },
+    grid: { body: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>' },
+    receipt: { body: '<path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2V3z"/><path d="M9 8h6M9 12h6M9 16h3"/>' },
+    tank: { body: '<path d="M4 21V7a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v14"/><path d="M2.5 21h15"/><path d="M8 8h4M8 12h4"/><path d="M16 10h2.5a2 2 0 0 1 2 2v5a1.5 1.5 0 0 0 3 0V9l-3-3"/>' },
+    tag: { body: '<path d="M20.6 13.4 12.4 21.6a2 2 0 0 1-2.8 0l-7.2-7.2A2 2 0 0 1 2 13V4a2 2 0 0 1 2-2h9a2 2 0 0 1 1.4.6l6.2 6.2a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>' },
+    wallet: { body: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/><circle cx="17" cy="15" r="1.3"/>' },
+    users: { body: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>' },
+    chart: { body: '<path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/>' },
+    plus: { body: '<path d="M12 5v14M5 12h14"/>' },
+    arrow: { body: '<path d="M4 12h15M13 6l6 6-6 6"/>' },
+    x: { body: '<path d="M6 6l12 12M18 6L6 18"/>' },
+    check: { body: '<path d="M4 12.5l5 5L20 6.5"/>' },
+    alert: { body: '<path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9v5M12 17h.01"/>' },
+    info: { body: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>' },
+    clock: { body: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>' },
+    trend: { body: '<path d="M3 17l6-6 4 4 7-8"/><path d="M14 7h6v6"/>' },
+    coins: { body: '<circle cx="12" cy="12" r="8"/><path d="M12 8v8M9.5 10h5M9.5 14h5"/>' },
+    card: { body: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/>' },
+    bolt: { body: '<path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/>' },
+    fuel: { body: '<path d="M14 3H7a2 2 0 0 0-2 2v16h10V5a2 2 0 0 0-1-2z"/><path d="M5 11h10"/><path d="M14 8h2l3 3v7a1.5 1.5 0 0 1-3 0v-4h-2"/>' },
+    download: { body: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 21h16"/>' },
+  };
+  const icon = (name) => {
+    const it = ICONS[name];
+    if (!it) return '';
+    if (it.fill) return `<svg viewBox="${it.vb}" aria-hidden="true" focusable="false">${it.body}</svg>`;
+    return `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${it.body}</svg>`;
+  };
+  const emptyState = (title, text, iconName = 'drop') => `<div class="empty">${icon(iconName)}<strong>${esc(title)}</strong><p>${esc(text)}</p></div>`;
+  const paymentBadge = (method) => `<span class="badge badge-${esc(method)}">${esc(payLabel(method))}</span>`;
+
+  /* ---------- state ---------- */
+  const STATION_KEY = 'grifo_station';
+  const state = {
+    role: loadRole(),
+    station: '',
+    route: null,
+    dashboard: null,
+    products: [],
+    pumps: [],
+    customers: [],
+    sales: [],
+    shifts: [],
+    refills: [],
+    report: null,
+    sale: { product_id: 0, mode: 'monto', amount: '20', quantity: '10', qty_fresh: true, payment_method: 'efectivo', cash_received: '', pump_id: 0, customer_id: 0, plate: '' },
+    chat: { open: false, busy: false, greeted: false, messages: [], suggestions: ['¿Cómo están los tanques?', '¿Cuánto vendimos hoy?', 'Resumen del turno', '¿Quién debe más?'] },
+    renderToken: 0,
+  };
+
+  /* ---------- api ---------- */
+  async function api(path, opts = {}) {
+    const init = { method: opts.method || 'GET', headers: { Accept: 'application/json' } };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    let res;
+    try {
+      res = await fetch(path, init);
+    } catch {
+      throw new Error('No se pudo conectar con el servidor local');
+    }
+    let data = null;
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+    if (!res.ok) {
+      const msg = (data && (data.message || (data.error && data.error.message) || data.detail)) || `Error ${res.status}`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  /* ---------- toast ---------- */
+  function toast(message, kind = 'ok') {
+    const host = $('#toast');
+    if (!host) return;
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind === 'error' ? ' is-error' : '');
+    el.textContent = message;
+    host.appendChild(el);
+    setTimeout(() => { el.classList.add('is-out'); setTimeout(() => el.remove(), 300); }, 4200);
+  }
+
+  /* ---------- modal ---------- */
+  let lastFocus = null;
+  function openModal(html) {
+    lastFocus = document.activeElement;
+    const root = $('#modal-root');
+    root.innerHTML = `<div class="modal-backdrop" data-backdrop="1"><section class="modal" role="dialog" aria-modal="true">${html}</section></div>`;
+    const focusable = root.querySelector('input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea, button');
+    if (focusable) setTimeout(() => { try { focusable.focus({ preventScroll: true }); } catch { /* noop */ } }, 30);
+  }
+  function closeModal() {
+    const root = $('#modal-root');
+    if (!root) return;
+    root.innerHTML = '';
+    if (lastFocus && typeof lastFocus.focus === 'function' && document.contains(lastFocus)) {
+      try { lastFocus.focus({ preventScroll: true }); } catch { /* noop */ }
+    }
+    lastFocus = null;
+  }
+  const modalShell = (title, sub, body) => `
+    <header class="modal-head">
+      <h2>${esc(title)}</h2>
+      <button class="icon-btn" type="button" data-action="close-modal" aria-label="Cerrar">${icon('x')}</button>
+    </header>
+    ${sub ? `<p class="modal-sub">${sub}</p>` : ''}
+    ${body}`;
+
+  /* ---------- shell ---------- */
+  function updateClock() {
+    const el = $('#clock');
+    if (el) el.textContent = clockFmt.format(new Date()).replace(',', ' ·');
+  }
+  function closeSidebar() {
+    const sb = $('#sidebar'); const sc = $('#scrim'); const btn = $('.menu-btn');
+    if (sb) sb.classList.remove('open');
+    if (sc) sc.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+  function openSidebar() {
+    const sb = $('#sidebar'); const sc = $('#scrim'); const btn = $('.menu-btn');
+    if (sb) sb.classList.add('open');
+    if (sc) sc.hidden = false;
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  }
+  function renderShellShift() {
+    const host = $('#sideShift');
+    if (!host) return;
+    const d = state.dashboard;
+    if (!d) { host.innerHTML = '<strong><span class="dot"></span>Caja</strong><p>Consultando…</p>'; return; }
+    if (d.shift_open) {
+      host.className = 'side-shift is-open';
+      host.innerHTML = `<strong><span class="dot"></span>Turno abierto</strong><p>${esc(d.shift_operator)} · desde ${esc(fmtTime(d.shift_opened_at))}</p><p>Caja esperada <b>${money(d.shift_expected_cash_cents)}</b></p>`;
+    } else {
+      host.className = 'side-shift';
+      host.innerHTML = '<strong><span class="dot"></span>Caja cerrada</strong><p>No hay turno abierto.</p><p>Abre caja para registrar ventas.</p>';
+    }
+  }
+  async function refreshShell() {
+    try {
+      const d = await api('/api/dashboard');
+      state.dashboard = d;
+      renderShellShift();
+    } catch { /* shell stays as-is */ }
+  }
+  function applyRole() {
+    const role = state.role;
+    const conf = ROLES[role];
+    document.body.dataset.role = role;
+    $$('.nav-item').forEach((a) => { a.hidden = !conf.routes.includes(a.dataset.nav); });
+    $$('.role-btn').forEach((b) => { b.setAttribute('aria-pressed', String(b.dataset.role === role)); });
+    const brand = $('#brandLink');
+    if (brand) brand.setAttribute('href', '#' + conf.home);
+    const ventasLabel = $('[data-nav-label="ventas"]');
+    if (ventasLabel) ventasLabel.textContent = role === 'operador' ? 'Despacho' : 'Ventas';
+    document.title = role === 'operador' ? 'El Grifo · Despacho rápido' : 'El Grifo · ERP en Blood';
+  }
+  function setRole(role) {
+    if (!ROLES[role] || state.role === role) return;
+    state.role = role;
+    try { localStorage.setItem('grifo_role', role); } catch { /* noop */ }
+    applyRole();
+    closeModal();
+    toast(role === 'operador' ? 'Perfil operador activo · despacho rápido' : 'Perfil administrador activo');
+    const home = ROLES[role].home;
+    if (!ROLES[role].routes.includes(state.route)) {
+      if (location.hash === '#' + home) renderRoute(); else location.hash = '#' + home;
+    } else {
+      renderRoute();
+    }
+  }
+  function setActiveNav(route) {
+    $$('.nav-item').forEach((a) => {
+      if (a.dataset.nav === route) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+    const crumb = $('#crumb');
+    if (crumb) crumb.textContent = route === 'ventas' && state.role === 'operador' ? 'Despacho rápido' : (ROUTES[route] || ROUTES.panel).crumb;
+  }
+  function setView(html) {
+    const view = $('#view');
+    if (view) view.innerHTML = html;
+  }
+
+  /* ---------- router ---------- */
+  const RENDERERS = {};
+  async function renderRoute() {
+    const conf = ROLES[state.role];
+    const raw = (location.hash || ('#' + conf.home)).replace(/^#\/?/, '').split('?')[0] || conf.home;
+    let route = ROUTES[raw] ? raw : conf.home;
+    if (!conf.routes.includes(route)) {
+      const home = '#' + conf.home;
+      if (location.hash === home) route = conf.home;
+      else { location.hash = home; return; }
+    }
+    closeSidebar();
+    if (state.route !== route) closeModal();
+    state.route = route;
+    setActiveNav(route);
+    const token = ++state.renderToken;
+    const view = $('#view');
+    if (view && !view.querySelector('.page-head')) {
+      view.innerHTML = '<div class="loading"><span class="loading-drop" aria-hidden="true"></span><p>Cargando el grifo…</p></div>';
+    }
+    try {
+      await RENDERERS[route](token);
+    } catch (err) {
+      if (token !== state.renderToken) return;
+      setView(`<div class="page-head"><div><p class="overline">Algo salió mal</p><h1>Sin conexión</h1><p class="page-desc">${esc(err.message || String(err))}</p></div><div class="page-actions"><button class="btn btn-primary" type="button" data-action="reload">Reintentar</button></div></div>`);
+    }
+  }
+  function go(route) {
+    const target = '#' + route;
+    if (location.hash === target) renderRoute(); else location.hash = target;
+  }
+
+  /* ---------- shared render pieces ---------- */
+  function weekRows(week) {
+    const map = new Map((week || []).map((d) => [d.day, d]));
+    const todayKey = dayKey(new Date());
+    const out = [];
+    const now = Date.now();
+    for (let i = 6; i >= 0; i -= 1) {
+      const k = dayKey(new Date(now - i * 86400000));
+      const row = map.get(k) || { day: k, total_cents: 0, quantity_centi: 0, count: 0 };
+      out.push({ ...row, isToday: k === todayKey, label: wdShort(k) });
+    }
+    return out;
+  }
+  function weekBarsHTML(rows) {
+    const max = Math.max(1, ...rows.map((r) => r.total_cents || 0));
+    return `<div class="bars">${rows.map((r) => {
+      const h = r.total_cents > 0 ? Math.max(5, Math.round((r.total_cents * 100) / max)) : 4;
+      return `<div class="bar-col${r.isToday ? ' is-today' : ''}${r.total_cents > 0 ? '' : ' is-empty'}">
+        <span class="bar-val">${r.total_cents > 0 ? moneyShort(r.total_cents) : '—'}</span>
+        <div class="bar-fill" style="--h:${h}%"></div>
+        <span class="bar-day">${esc(r.isToday ? 'HOY' : r.label)}</span>
+      </div>`;
+    }).join('')}</div>`;
+  }
+  function tankRowsHTML(tanks) {
+    if (!tanks.length) return emptyState('Sin tanques', 'No hay combustibles con tanque asignado.', 'tank');
+    return `<div class="tank-list">${tanks.map((t) => {
+      const pct = levelOf(t);
+      const low = t.min_stock_centi > 0 && t.stock_centi <= t.min_stock_centi;
+      return `<div class="tank-row">
+        <div class="tank-id"><strong>${esc(t.name)}</strong><span>${esc(t.tank_code)} · ${esc(t.tag)}</span></div>
+        <div class="bar ${toneOf(t.color)}${low ? ' is-low' : ''}" role="img" aria-label="${Math.round(pct)}% de nivel"><i style="--w:${pct}%"></i></div>
+        <div class="tank-pct${low ? ' is-low' : ''}"><b>${Math.round(pct)}%</b> · ${qtyShort(t.stock_centi, t.unit)}</div>
+      </div>`;
+    }).join('')}</div>`;
+  }
+  function mixHTML(mix) {
+    if (!mix || !mix.length) return emptyState('Sin ventas hoy', 'El mix de pagos aparecerá cuando registres la primera venta del día.', 'card');
+    const total = mix.reduce((acc, m) => acc + (m.total_cents || 0), 0) || 1;
+    const toneFor = { efectivo: 'tone-green', tarjeta: 'tone-lav', yape: 'tone-pink', plin: 'tone-yellow', credito: 'tone-red' };
+    return mix.map((m) => {
+      const pct = Math.max(2, Math.round((m.total_cents * 100) / total));
+      const tone = toneFor[m.method] || 'tone-cream';
+      return `<div class="mix-row">
+        <span>${esc(payLabel(m.method))}</span>
+        <div class="bar ${tone}"><i style="--w:${pct}%"></i></div>
+        <b title="${m.count} ventas">${money(m.total_cents)}</b>
+      </div>`;
+    }).join('');
+  }
+  function salesTableHTML(sales, compact = false) {
+    if (!sales || !sales.length) return emptyState('Aún no hay ventas', 'Registra la primera venta del turno desde la sección Ventas.', 'receipt');
+    if (compact) {
+      return `<div class="table-wrap"><table class="data">
+        <thead><tr><th>Recibo</th><th>Producto</th><th class="num">Total</th><th>Pago</th></tr></thead>
+        <tbody>${sales.map((s) => `<tr>
+          <td class="nowrap"><div class="cell-main"><strong>#${s.id}</strong></div><span class="cell-sub">${esc(fmtTime(s.created_at))}</span></td>
+          <td><div class="cell-main"><strong>${esc(s.product_name)}</strong><span class="tag">${esc(s.product_tag)}</span></div><span class="cell-sub">${qty(s.quantity_centi, s.unit)}${s.customer_name ? ' · ' + esc(oneLine(s.customer_name, 26)) : ''}${s.plate ? ' · ' + esc(s.plate) : ''}</span></td>
+          <td class="num cell-amt">${money(s.total_cents)}${s.payment_method === 'efectivo' && s.change_cents > 0 ? `<span class="cell-sub">Vuelto ${money(s.change_cents)}</span>` : ''}</td>
+          <td>${paymentBadge(s.payment_method)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>`;
+    }
+    return `<div class="table-wrap table-wrap--scroll"><table class="data">
+      <thead><tr><th>Recibo</th><th>Producto</th><th class="num">Cantidad</th><th class="num">Total</th><th>Pago</th><th>Cliente / placa</th><th>Surtidor</th></tr></thead>
+      <tbody>${sales.map((s) => `<tr>
+        <td class="nowrap"><div class="cell-main"><strong>#${s.id}</strong></div><span class="cell-sub">${esc(fmtDT(s.created_at))}</span></td>
+        <td><div class="cell-main"><strong>${esc(s.product_name)}</strong><span class="tag">${esc(s.product_tag)}</span></div><span class="cell-sub">${money(s.unit_price_cents)} / ${esc(s.unit)}</span></td>
+        <td class="num">${qty(s.quantity_centi, s.unit)}</td>
+        <td class="num cell-amt">${money(s.total_cents)}</td>
+        <td>${paymentBadge(s.payment_method)}${s.payment_method === 'efectivo' && s.cash_received_cents > s.total_cents ? `<span class="cell-sub">Recibió ${money(s.cash_received_cents)} · Vuelto ${money(s.change_cents)}</span>` : ''}</td>
+        <td>${s.customer_name ? `<div class="cell-main"><strong>${esc(oneLine(s.customer_name, 28))}</strong></div>` : '<span class="muted">—</span>'}${s.plate ? `<span class="cell-sub">${esc(s.plate)}</span>` : ''}</td>
+        <td class="nowrap muted">${esc(s.pump_name || 'Mostrador')}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>`;
+  }
+  function kpiHTML({ tone, tag, ico, value, sub }, i) {
+    return `<article class="kpi kpi--${tone} reveal" style="--i:${i}">
+      <div class="kpi-tag"><span>${esc(tag)}</span>${icon(ico)}</div>
+      <div class="kpi-value">${value}</div>
+      <div class="kpi-sub">${sub}</div>
+    </article>`;
+  }
+  function currentShiftPanelHTML(d) {
+    if (!d.shift_open) {
+      return `<section class="panel shift-card reveal" style="--i:2">
+        <div class="panel-head"><h3>Turno en curso</h3><span class="badge badge-closed">Cerrado</span></div>
+        <p class="page-desc" style="margin-top:0">No hay caja abierta. Abre un turno para registrar ventas y controlar el efectivo.</p>
+        <div class="page-actions" style="margin-top:16px">
+          <button class="btn btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button>
+          <button class="btn btn-ghost" type="button" data-action="go" data-route="turnos">Ver turnos</button>
+        </div>
+      </section>`;
+    }
+    return `<section class="panel shift-card reveal" style="--i:2">
+      <div class="panel-head"><h3>Turno en curso</h3><span class="badge badge-open">Abierto · #${d.shift_id}</span></div>
+      <div class="shift-op"><strong>${esc(d.shift_operator)}</strong><span class="tag tag--yellow">Desde ${esc(fmtTime(d.shift_opened_at))}</span></div>
+      <p class="shift-meta">Fondo inicial ${money(d.shift_opening_cash_cents)} · ${d.shift_sales_count} ventas registradas</p>
+      <div class="stat-grid">
+        <div class="stat"><span>Efectivo ventas</span><strong>${money(d.shift_cash_sales_cents)}</strong></div>
+        <div class="stat"><span>Efectivo recibido</span><strong>${money(d.shift_cash_received_cents)}</strong></div>
+        <div class="stat"><span>Vuelto entregado</span><strong>${money(d.shift_change_cents)}</strong></div>
+        <div class="stat"><span>Caja esperada</span><strong>${money(d.shift_expected_cash_cents)}</strong></div>
+        <div class="stat"><span>Ventas totales</span><strong>${money(d.shift_total_sales_cents)}</strong></div>
+      </div>
+      <div class="page-actions">
+        <button class="btn btn-primary" type="button" data-action="close-shift-modal">Cerrar caja</button>
+        <button class="btn btn-ghost" type="button" data-action="go" data-route="turnos">Ver turnos</button>
+      </div>
+    </section>`;
+  }
+
+  /* ---------- view: panel ---------- */
+  RENDERERS.panel = async (token) => {
+    const d = await api('/api/dashboard');
+    if (token !== state.renderToken) return;
+    state.dashboard = d;
+    renderShellShift();
+    const avgTicket = d.today_tx > 0 ? Math.round(d.today_sales_cents / d.today_tx) : 0;
+    const week = weekRows(d.week);
+    const weekTotal = week.reduce((a, r) => a + (r.total_cents || 0), 0);
+    const alerts = d.alerts || [];
+    const shiftDesc = d.shift_open
+      ? `Turno de <b style="color:var(--ink)">${esc(d.shift_operator)}</b> abierto desde las ${esc(fmtTime(d.shift_opened_at))}.`
+      : 'Caja cerrada. Abre un turno para empezar a vender.';
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Resumen operativo</p>
+          <h1>El grifo, <em>en vivo</em></h1>
+          <p class="page-desc">${esc(dateLong())}. ${shiftDesc}</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="toggle-chat">${icon('drop')}Preguntar a Gotita</button>
+          <button class="btn btn-primary" type="button" data-action="go" data-route="ventas">${icon('plus')}Nueva venta</button>
+        </div>
+      </div>
+      ${!d.shift_open ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>No hay turno abierto.</strong> Abre la caja para registrar ventas.</span><button class="btn btn-sm btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button></div>` : ''}
+      ${alerts.length ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>${alerts.length} producto${alerts.length === 1 ? '' : 's'} en nivel crítico:</strong> ${alerts.map((a) => esc(a.name)).join(', ')}.</span><button class="btn btn-sm btn-ghost" type="button" data-action="go" data-route="tanques">Revisar tanques</button></div>` : ''}
+      <div class="kpis">
+        ${kpiHTML({ tone: 'red', tag: 'Ventas de hoy', ico: 'receipt', value: money(d.today_sales_cents), sub: `<b>${d.today_tx}</b> ticket${d.today_tx === 1 ? '' : 's'} · prom. <b>${money(avgTicket)}</b>` }, 1)}
+        ${kpiHTML({ tone: d.shift_open ? 'green' : 'pink', tag: 'Caja del turno', ico: 'wallet', value: d.shift_open ? money(d.shift_expected_cash_cents) : '<small>Sin turno</small>', sub: d.shift_open ? `Fondo ${money(d.shift_opening_cash_cents)} + efectivo <b>${money(d.shift_cash_sales_cents)}</b>` : 'Abre caja para empezar' }, 2)}
+        ${kpiHTML({ tone: 'yellow', tag: 'Crédito por cobrar', ico: 'users', value: money(d.credit_outstanding_cents), sub: `<b>${d.customers_count}</b> cliente${d.customers_count === 1 ? '' : 's'} en cartera` }, 3)}
+        ${kpiHTML({ tone: 'lav', tag: 'Volumen de hoy', ico: 'fuel', value: `${qtyShort(d.today_volume_centi, '')}<small> gal eq.</small>`, sub: `Combustible despachado · <b>${d.tanks.length}</b> tanque${d.tanks.length === 1 ? '' : 's'}` }, 4)}
+      </div>
+      <div class="dash-grid">
+        <div class="stack">
+          <section class="panel reveal" style="--i:3">
+            <div class="panel-head"><h2>Ventas últimos 7 días</h2><span class="hint">Total ${money(weekTotal)}</span></div>
+            ${weekBarsHTML(week)}
+          </section>
+          <section class="panel reveal" style="--i:4">
+            <div class="panel-head"><h2>Últimas ventas</h2><button class="panel-link" type="button" data-action="go" data-route="ventas">Ver todas</button></div>
+            ${salesTableHTML(d.recent_sales, true)}
+          </section>
+        </div>
+        <div class="stack">
+          ${currentShiftPanelHTML(d)}
+          <section class="panel reveal" style="--i:3">
+            <div class="panel-head"><h2>Nivel de tanques</h2><button class="panel-link" type="button" data-action="go" data-route="tanques">Gestionar</button></div>
+            ${tankRowsHTML(d.tanks)}
+          </section>
+          <section class="panel reveal" style="--i:4">
+            <div class="panel-head"><h2>Mix de pagos de hoy</h2><span class="hint">${d.payment_mix.reduce((a, m) => a + m.count, 0)} ventas</span></div>
+            ${mixHTML(d.payment_mix)}
+          </section>
+        </div>
+      </div>
+    `);
+  };
+
+  /* ---------- view: ventas ---------- */
+  const isFuel = (p) => p && p.category === 'combustible';
+  const defaultQtyFor = () => '10';
+  const defaultAmountFor = () => '20';
+  const MODE_CHIPS = { monto: ['10', '20', '30', '50', '100'], volumen: ['5', '10', '15', '20'] };
+  function pumpsFor(productId) { return state.pumps.filter((p) => p.product_id === productId); }
+  function stationNames() {
+    const out = [];
+    for (const p of state.pumps) {
+      const st = p.station || 'Estación 1';
+      if (!out.includes(st)) out.push(st);
+    }
+    return out;
+  }
+  function matchStation(raw) {
+    const names = stationNames();
+    const q = String(raw || '').trim().toLowerCase();
+    if (!q) return '';
+    const exact = names.find((n) => n.toLowerCase() === q);
+    if (exact) return exact;
+    const m = q.match(/^(?:estacion|estación|est|e)[\s_-]*(\d+)$/);
+    const idx = m ? Number(m[1]) : (/^\d+$/.test(q) ? Number(q) : NaN);
+    if (Number.isInteger(idx) && idx >= 1 && idx <= names.length) return names[idx - 1];
+    return '';
+  }
+  function saveStation(name) {
+    try { localStorage.setItem(STATION_KEY, name); } catch { /* almacenamiento no disponible */ }
+  }
+  function ensureStation() {
+    const names = stationNames();
+    if (!names.length) { state.station = ''; return; }
+    let urlRaw = '';
+    try {
+      const params = new URLSearchParams(location.search);
+      urlRaw = params.get('estacion') || params.get('station') || '';
+    } catch { urlRaw = ''; }
+    const fromUrl = matchStation(urlRaw);
+    if (fromUrl) { state.station = fromUrl; saveStation(fromUrl); return; }
+    let saved = '';
+    try { saved = localStorage.getItem(STATION_KEY) || ''; } catch { saved = ''; }
+    const fromSaved = matchStation(saved);
+    if (fromSaved) { state.station = fromSaved; return; }
+    state.station = names[0];
+    saveStation(state.station);
+  }
+  function stationPumps(productId) {
+    const st = state.station;
+    return state.pumps.filter((p) => p.product_id === productId && (!st || (p.station || 'Estación 1') === st));
+  }
+  function salePumpsFor(productId) {
+    return state.role === 'operador' ? stationPumps(productId) : pumpsFor(productId);
+  }
+  function normalizeSaleDraft() {
+    const s = state.sale;
+    const product = state.products.find((p) => p.id === s.product_id) || state.products[0];
+    if (!product) { s.product_id = 0; return; }
+    if (s.product_id !== product.id) {
+      s.product_id = product.id;
+      s.quantity = defaultQtyFor();
+      s.amount = defaultAmountFor();
+      s.qty_fresh = true;
+    }
+    if (s.mode !== 'monto' && s.mode !== 'volumen') s.mode = 'monto';
+    if (typeof s.amount !== 'string') s.amount = defaultAmountFor();
+    if (typeof s.quantity !== 'string') s.quantity = defaultQtyFor();
+    if (typeof s.cash_received !== 'string') s.cash_received = '';
+    const pumps = salePumpsFor(product.id);
+    if (!pumps.some((p) => p.id === s.pump_id)) s.pump_id = pumps.length ? pumps[0].id : 0;
+    if (state.role === 'operador') {
+      if (!OPERATOR_PAYMENTS.some(([val]) => val === s.payment_method)) s.payment_method = 'efectivo';
+      s.customer_id = 0;
+      s.plate = '';
+    } else {
+      if (!PAY_LABEL[s.payment_method]) s.payment_method = 'efectivo';
+      if (!state.customers.some((c) => c.id === s.customer_id)) s.customer_id = 0;
+    }
+  }
+  function saleCommonFieldsHTML(product, compact = false) {
+    const s = state.sale;
+    const pumps = salePumpsFor(product.id);
+    const pumpSelect = pumps.length
+      ? `<select class="input" id="salePump" name="pump_id">${compact
+          ? pumps.map((p) => `<option value="${p.id}"${p.id === s.pump_id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')
+          : stationNames().map((st) => {
+              const list = pumps.filter((p) => (p.station || 'Estación 1') === st);
+              return list.length
+                ? `<optgroup label="${esc(st)}">${list.map((p) => `<option value="${p.id}"${p.id === s.pump_id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`
+                : '';
+            }).join('')}</select>`
+      : `<select class="input" id="salePump" disabled aria-label="Surtidor no aplica"><option>${compact ? 'Sin surtidor en esta estación' : 'Mostrador (sin surtidor)'}</option></select>`;
+    const methods = compact ? OPERATOR_PAYMENTS : PAYMENTS;
+    const payOpts = methods.map(([val, label], idx) => {
+      const cls = compact ? 'pay-opt pay-opt--big' : `pay-opt${idx < 2 ? ' pay-opt--main' : ''}`;
+      return `<label class="${cls}"><input class="sr-only" type="radio" name="payment_method" value="${val}"${s.payment_method === val ? ' checked' : ''}><span>${label}</span></label>`;
+    }).join('');
+    const contactHTML = compact ? '' : `
+      <div class="field-row">
+        <div class="field">
+          <label class="lbl" for="saleCustomer">Cliente <span class="opt" id="customerOpt">· opcional</span></label>
+          <select class="input" id="saleCustomer" name="customer_id">
+            <option value="0"${s.customer_id === 0 ? ' selected' : ''}>Público general</option>
+            ${state.customers.map((c) => `<option value="${c.id}"${c.id === s.customer_id ? ' selected' : ''}>${esc(oneLine(c.name, 30))}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label class="lbl" for="salePlate">Placa <span class="opt">· opcional</span></label>
+          <input class="input" id="salePlate" name="plate" type="text" maxlength="7" value="${esc(s.plate)}" placeholder="A4D-220" autocomplete="off" autocapitalize="characters" spellcheck="false" data-filter="plate" aria-describedby="salePreview">
+        </div>
+      </div>`;
+    return `
+      <div class="field">
+        <label class="lbl" for="salePump">${compact ? 'Surtidor' : 'Surtidor / manguera'}</label>
+        ${pumpSelect}
+      </div>
+
+      <div class="field">
+        <span class="lbl" id="payLbl">Medio de pago</span>
+        <div class="pay-grid${compact ? ' pay-grid--two' : ''}" role="radiogroup" aria-labelledby="payLbl">
+          ${payOpts}
+        </div>
+      </div>
+
+      <div class="field" id="saleCashField"${s.payment_method !== 'efectivo' ? ' hidden' : ''}>
+        <label class="lbl" for="saleCash">Efectivo recibido <span class="opt">· ¿cuánto dio? vacío = exacto</span></label>
+        <div class="input-affix"><span>S/</span><input class="input" id="saleCash" name="cash_received" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${esc(s.cash_received || '')}" placeholder="Ej. 50.00" autocomplete="off" aria-describedby="saleChange"></div>
+        <div class="chip-row cash-chips">
+          <button class="chip" type="button" data-action="cash-exact">Monto exacto</button>
+          <button class="chip" type="button" data-action="cash-val" data-val="20">S/ 20</button>
+          <button class="chip" type="button" data-action="cash-val" data-val="50">S/ 50</button>
+          <button class="chip" type="button" data-action="cash-val" data-val="100">S/ 100</button>
+        </div>
+        <div class="change-box" id="saleChangeBox" hidden>
+          <span id="saleChangeLbl">Vuelto</span>
+          <strong id="saleChange" aria-live="polite">S/ 0.00</strong>
+        </div>
+      </div>${contactHTML}`;
+  }
+  function salePreviewHTML(product) {
+    const monto = state.sale.mode !== 'volumen';
+    return `<div class="preview" id="salePreview" aria-live="polite">
+        <div class="preview-main" id="salePreviewMain">${monto ? 'S/ 0.00' : `0.00 ${esc(product.unit)}`}</div>
+        <div class="preview-sub" id="salePreviewSub">${monto ? 'Ingresa el monto en soles.' : `Ingresa el volumen en ${esc(product.unit)}.`}</div>
+      </div>`;
+  }
+  function saleModeHTML(product) {
+    const m = state.sale.mode === 'volumen' ? 'volumen' : 'monto';
+    return `<div class="field">
+        <span class="lbl" id="saleModeLbl">Tipo de venta</span>
+        <div class="seg" role="radiogroup" aria-labelledby="saleModeLbl">
+          <label><input class="sr-only" type="radio" name="sale_mode" value="monto"${m === 'monto' ? ' checked' : ''}><span>Monto en S/</span></label>
+          <label><input class="sr-only" type="radio" name="sale_mode" value="volumen"${m === 'volumen' ? ' checked' : ''}><span>Volumen (${esc(product.unit)})</span></label>
+        </div>
+      </div>`;
+  }
+  function saleValueFieldHTML(product) {
+    const s = state.sale;
+    const monto = s.mode === 'monto';
+    const val = monto ? s.amount : s.quantity;
+    const chips = MODE_CHIPS[monto ? 'monto' : 'volumen'];
+    const stepLbl = monto ? 'S/ 1' : `1 ${esc(product.unit)}`;
+    return `<div class="field">
+        <label class="lbl" for="saleValue">${monto ? 'Monto' : 'Cantidad'} <span class="opt">· ${monto ? 'precio fijo en soles' : `volumen en ${esc(product.unit)}`}</span></label>
+        <div class="qty-row">
+          <button class="qty-step" type="button" data-action="sale-step" data-delta="-1" aria-label="Restar ${stepLbl}">−</button>
+          <div class="qty-affix"><span>${monto ? 'S/' : esc(product.unit)}</span><input class="input qty-input" id="saleValue" name="sale_value" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${esc(val)}" placeholder="0.00" autocomplete="off" aria-describedby="salePreview"></div>
+          <button class="qty-step" type="button" data-action="sale-step" data-delta="1" aria-label="Sumar ${stepLbl}">+</button>
+        </div>
+        <div class="chip-row">
+          ${chips.map((n) => `<button class="chip" type="button" data-action="sale-qty" data-val="${n}">${monto ? 'S/ ' + n : n + ' ' + esc(product.unit)}</button>`).join('')}
+          <span class="chip-hint">Stock: ${qty(product.stock_centi, product.unit)}</span>
+        </div>
+      </div>`;
+  }
+  function saleFormHTML() {
+    const s = state.sale;
+    const product = state.products.find((p) => p.id === s.product_id) || state.products[0];
+    if (!product) return emptyState('Sin combustibles', 'No hay combustibles cargados en el sistema.', 'fuel');
+    const opt = (p) => `<option value="${p.id}"${p.id === product.id ? ' selected' : ''}>${esc(p.name)} · ${money(p.price_cents)} / ${esc(p.unit)}</option>`;
+    return `<form data-form="sale" id="saleForm" autocomplete="off" novalidate>
+      <div class="field">
+        <label class="lbl" for="saleProduct">Combustible</label>
+        <select class="input" id="saleProduct" name="product_id">
+          <optgroup label="Combustibles">${state.products.map(opt).join('')}</optgroup>
+        </select>
+      </div>
+
+      ${saleModeHTML(product)}
+      <div id="saleValueField">${saleValueFieldHTML(product)}</div>
+
+      ${saleCommonFieldsHTML(product)}
+
+      ${salePreviewHTML(product)}
+
+      <button class="btn btn-primary btn-block" id="saleSubmit" type="submit">${icon('check')}Registrar venta</button>
+    </form>`;
+  }
+  function applySaleMode(mode) {
+    const next = mode === 'volumen' ? 'volumen' : 'monto';
+    if (state.sale.mode === next) return;
+    state.sale.mode = next;
+    state.sale.qty_fresh = true;
+    const product = state.products.find((p) => p.id === state.sale.product_id) || state.products[0];
+    if (!product) return;
+    const field = $('#saleValueField');
+    if (field) field.innerHTML = saleValueFieldHTML(product);
+    updateSalePreview();
+    refocusSaleEl('saleValue');
+  }
+  function updateSalePreview() {
+    const form = $('#saleForm');
+    if (!form) return;
+    const product = state.products.find((p) => p.id === state.sale.product_id) || state.products[0];
+    const box = $('#salePreview'); const main = $('#salePreviewMain'); const sub = $('#salePreviewSub'); const btn = $('#saleSubmit');
+    if (!product || !box || !main || !sub || !btn) return;
+    const s = state.sale;
+    const modeEl = form.querySelector('input[name="sale_mode"]:checked');
+    const monto = (modeEl ? modeEl.value : s.mode) === 'monto';
+    s.mode = monto ? 'monto' : 'volumen';
+    const valInput = $('#saleValue', form);
+    const rawVal = valInput ? valInput.value : (monto ? s.amount : s.quantity);
+    if (monto) s.amount = rawVal; else s.quantity = rawVal;
+    const methodEl = form.querySelector('input[name="payment_method"]:checked');
+    const method = methodEl ? methodEl.value : s.payment_method;
+    s.payment_method = method;
+    const customerId = Number(($('#saleCustomer', form) || {}).value || 0);
+    s.customer_id = customerId;
+    s.plate = (($('#salePlate', form) || {}).value || '');
+    const pumpEl = $('#salePump', form);
+    if (pumpEl && pumpEl.value) s.pump_id = Number(pumpEl.value) || 0;
+    const cashField = $('#saleCashField', form);
+    if (cashField) cashField.hidden = method !== 'efectivo';
+    const cashInput = $('#saleCash', form);
+    const cashRaw = method === 'efectivo' && cashInput ? String(cashInput.value || '').trim() : '';
+    s.cash_received = method === 'efectivo' && cashInput ? cashInput.value : '';
+    const optLbl = $('#customerOpt');
+    if (optLbl) optLbl.textContent = method === 'credito' ? '· obligatorio' : '· opcional';
+
+    const plateRaw = String(s.plate || '').trim().toUpperCase();
+    const plateInput = $('#salePlate', form);
+    const plateBad = plateRaw.length > 0 && !validPlate(plateRaw);
+    setInvalid(plateInput, plateBad);
+
+    const bad = [];
+    let qtyCenti = 0;
+    let total = 0;
+    if (monto) {
+      const amountCents = parseMoney(rawVal);
+      const amountOk = Number.isFinite(amountCents) && amountCents > 0;
+      let inputBad = !amountOk;
+      if (!amountOk) {
+        bad.push('Ingresa un monto mayor que cero.');
+      } else if (amountCents > MAX_MONEY_CENTS) {
+        inputBad = true;
+        bad.push('El monto es demasiado grande (máx. S/ 100,000.00).');
+      } else {
+        qtyCenti = Math.floor((amountCents * 100 + Math.floor(product.price_cents / 2)) / product.price_cents);
+        total = amountCents;
+        if (qtyCenti <= 0) {
+          inputBad = true;
+          bad.push('El monto es muy bajo para este combustible.');
+        } else if (qtyCenti > product.stock_centi) {
+          inputBad = true;
+          qtyCenti = 0;
+          bad.push(`Stock insuficiente: quedan ${qty(product.stock_centi, product.unit)}.`);
+        }
+      }
+      setInvalid(valInput, inputBad);
+    } else {
+      const qc = parseQty(rawVal);
+      const qOk = Number.isFinite(qc) && qc > 0;
+      if (!qOk) {
+        bad.push('Ingresa una cantidad mayor que cero.');
+      } else if (qc > 10000000) {
+        bad.push('La cantidad es demasiado grande (máx. 100,000.00).');
+        total = Math.floor((product.price_cents * qc) / 100);
+      } else if (qc > product.stock_centi) {
+        bad.push(`Stock insuficiente: quedan ${qty(product.stock_centi, product.unit)}.`);
+        total = Math.floor((product.price_cents * qc) / 100);
+      } else {
+        qtyCenti = qc;
+        total = Math.floor((product.price_cents * qc) / 100);
+      }
+      setInvalid(valInput, !qOk || qc > 10000000 || (qOk && qc > product.stock_centi));
+    }
+
+    const cashBox = $('#saleChangeBox', form);
+    const cashChange = $('#saleChange', form);
+    const cashLbl = $('#saleChangeLbl', form);
+    if (cashBox && cashChange && cashLbl) {
+      const showCash = method === 'efectivo' && total > 0 && Number.isFinite(total);
+      cashBox.hidden = !showCash;
+      cashBox.classList.remove('is-bad', 'is-ok');
+      setInvalid(cashInput, false);
+      if (showCash) {
+        let received = total;
+        let cashErr = '';
+        let short = 0;
+        if (cashRaw !== '') {
+          const rc = parseMoney(cashRaw);
+          if (!Number.isFinite(rc) || rc <= 0) cashErr = 'El efectivo recibido no es válido.';
+          else if (rc > MAX_CASH_CENTS) cashErr = 'El efectivo recibido es demasiado alto.';
+          else {
+            received = rc;
+            if (rc < total) short = total - rc;
+          }
+        }
+        if (cashErr || short > 0) {
+          cashLbl.textContent = short > 0 ? 'Falta' : 'Vuelto';
+          cashChange.textContent = short > 0 ? money(short) : money(0);
+          cashBox.classList.add('is-bad');
+          setInvalid(cashInput, true);
+          bad.push(short > 0 ? `El efectivo recibido no alcanza el total (faltan ${money(short)}).` : cashErr);
+        } else {
+          const change = received - total;
+          cashLbl.textContent = change > 0 ? 'Vuelto' : 'Vuelto · pago exacto';
+          cashChange.textContent = money(change);
+          if (change > 0) cashBox.classList.add('is-ok');
+        }
+      }
+    }
+
+    if (plateBad) bad.push('Placa incompleta: usa formato ABC-123.');
+    let extra = '';
+    if (method === 'credito') {
+      const c = state.customers.find((x) => x.id === customerId);
+      if (!c) {
+        bad.push('Elige un cliente para venta a crédito.');
+      } else if (c.credit_limit_cents <= 0) {
+        bad.push(`${oneLine(c.name, 28)} no tiene línea de crédito.`);
+      } else {
+        const available = c.credit_limit_cents - c.balance_cents;
+        if (total > available) bad.push(`Límite de crédito excedido: disponible ${money(Math.max(0, available))}.`);
+        else if (total > 0) extra = ` · Crédito disponible luego: ${money(available - total)}`;
+      }
+    }
+    if (state.dashboard && !state.dashboard.shift_open) bad.push('No hay turno abierto. Abre la caja primero.');
+
+    box.classList.toggle('is-bad', bad.length > 0);
+    if (monto) {
+      main.textContent = total > 0 ? money(total) : money(0);
+    } else {
+      const shownQc = parseQty(rawVal);
+      main.textContent = qty(Number.isFinite(shownQc) && shownQc > 0 ? shownQc : 0, product.unit);
+    }
+    if (bad.length) {
+      sub.textContent = bad[0];
+    } else if (total <= 0) {
+      sub.textContent = monto
+        ? `Ingresa el monto en soles por ${product.name}.`
+        : `Ingresa el volumen en ${product.unit} de ${product.name} (${money(product.price_cents)} / ${product.unit}).`;
+    } else if (monto) {
+      sub.textContent = `Precio fijo en soles · equivalen a ${qty(qtyCenti, product.unit)} de ${product.name} (${money(product.price_cents)} / ${product.unit})${extra}`;
+    } else {
+      sub.textContent = `Total ${money(total)} · ${qty(qtyCenti, product.unit)} × ${money(product.price_cents)} / ${product.unit} · ${product.name}${extra}`;
+    }
+    btn.disabled = bad.length > 0;
+  }
+  async function submitSale(form) {
+    const product = state.products.find((p) => p.id === state.sale.product_id);
+    if (!product) throw new Error('Elige un combustible');
+    const fd = new FormData(form);
+    const operator = state.role === 'operador';
+    const mode = String(fd.get('sale_mode') || state.sale.mode) === 'volumen' ? 'volumen' : 'monto';
+    const rawMethod = String(fd.get('payment_method') || 'efectivo');
+    const method = operator
+      ? (OPERATOR_PAYMENTS.some(([val]) => val === rawMethod) ? rawMethod : 'efectivo')
+      : rawMethod;
+    const customerId = operator ? 0 : Number(fd.get('customer_id') || 0);
+    const pumpId = Number(fd.get('pump_id') || 0);
+    const plate = operator ? '' : String(fd.get('plate') || '').trim().toUpperCase();
+    const rawVal = fd.get('sale_value');
+    const payload = {
+      product_id: product.id,
+      quantity_centi: 0,
+      payment_method: method,
+      pump_id: pumpId,
+      customer_id: customerId,
+      plate,
+      sale_mode: mode,
+      amount_cents: 0,
+      cash_received_cents: 0,
+    };
+    if (mode === 'monto') {
+      const amountCents = parseMoney(rawVal);
+      if (!Number.isFinite(amountCents) || amountCents <= 0) throw new Error('El monto debe ser mayor que cero');
+      if (amountCents > MAX_MONEY_CENTS) throw new Error('El monto es demasiado grande');
+      payload.amount_cents = amountCents;
+    } else {
+      const qtyCenti = parseQty(rawVal);
+      if (!Number.isFinite(qtyCenti) || qtyCenti <= 0) throw new Error('La cantidad debe ser mayor que cero');
+      payload.quantity_centi = qtyCenti;
+    }
+    if (plate.length > 0 && !validPlate(plate)) throw new Error('Placa no válida (usa formato ABC-123)');
+    if (method === 'credito' && customerId <= 0) throw new Error('Elige un cliente para venta a crédito');
+    if (method === 'efectivo') {
+      const cashRaw = String(fd.get('cash_received') || '').trim();
+      if (cashRaw !== '') {
+        const cashCents = parseMoney(cashRaw);
+        if (!Number.isFinite(cashCents) || cashCents <= 0) throw new Error('El efectivo recibido no es válido');
+        if (cashCents > MAX_CASH_CENTS) throw new Error('El efectivo recibido es demasiado alto');
+        payload.cash_received_cents = cashCents;
+      }
+    }
+    const btn = $('#saleSubmit');
+    if (btn) { btn.disabled = true; btn.innerHTML = 'Registrando…'; }
+    try {
+      const sale = await api('/api/sales', { method: 'POST', body: payload });
+      const vuelto = sale.change_cents > 0 ? ` · Vuelto ${money(sale.change_cents)}` : '';
+      toast(`Venta #${sale.id} registrada · ${money(sale.total_cents)}${vuelto}`);
+      state.sale = { product_id: product.id, mode, amount: defaultAmountFor(), quantity: defaultQtyFor(), qty_fresh: true, payment_method: 'efectivo', cash_received: '', pump_id: pumpId, customer_id: 0, plate: '' };
+      await renderRoute();
+      refreshShell();
+      refocusSaleEl('saleValue');
+    } catch (err) {
+      toast(err.message || 'No se pudo registrar la venta', 'error');
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('check')}Registrar venta`; }
+      updateSalePreview();
+    }
+  }
+  function posFuelHTML(p) {
+    const active = p.id === state.sale.product_id;
+    const pct = Math.round(levelOf(p));
+    const low = p.min_stock_centi > 0 && p.stock_centi <= p.min_stock_centi;
+    const count = stationPumps(p.id).length;
+    return `<button class="fuel-tile tone-${esc(p.color)}${active ? ' is-active' : ''}${low ? ' is-low' : ''}" type="button" data-action="sale-product" data-id="${p.id}" aria-pressed="${active}">
+      <span class="fuel-tile-top"><span class="tag tag--${esc(p.color)}">${esc(p.tag)}</span><span class="fuel-tile-pump">${count ? `${count} manguera${count === 1 ? '' : 's'}` : 'Sin surtidor'}</span></span>
+      <strong class="fuel-tile-name">${esc(p.name)}</strong>
+      <span class="fuel-tile-price">${money(p.price_cents)}<small> / ${esc(p.unit)}</small></span>
+      <span class="bar ${toneOf(p.color)}${low ? ' is-low' : ''}" aria-hidden="true"><i style="--w:${pct}%"></i></span>
+      <span class="fuel-tile-stock"><span>${low ? 'Nivel bajo' : `Nivel ${pct}%`}</span><span>${qtyShort(p.stock_centi, p.unit)}</span></span>
+    </button>`;
+  }
+  function stationPickerHTML() {
+    const names = stationNames();
+    if (!names.length) return '';
+    return `<label class="station-pick" title="Estación detectada en este equipo">
+            <span>Estación</span>
+            <select id="stationSelect" aria-label="Estación de trabajo">${names.map((n) => `<option value="${esc(n)}"${n === state.station ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>
+          </label>`;
+  }
+  function posHTML(d) {
+    const s = state.sale;
+    const product = state.products.find((p) => p.id === s.product_id) || state.products[0];
+    if (!product) return `<div class="page-head"><div><p class="overline">Despacho rápido</p><h1>Vende <em>al toque</em></h1></div></div>${emptyState('Sin combustibles', 'No hay combustibles cargados en el sistema.', 'fuel')}`;
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    return `
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Despacho rápido · perfil operador</p>
+          <h1>Vende <em>al toque</em></h1>
+          <p class="page-desc">Elige combustible, monto o volumen y medio de pago. En efectivo calcula el vuelto al toque. Presiona Enter para registrar la venta.</p>
+        </div>
+        <div class="page-actions">
+          ${stationPickerHTML()}
+          ${d.shift_open ? `<span class="badge badge-open">Turno #${d.shift_id} · ${esc(oneLine(d.shift_operator, 18))}</span>` : ''}
+          <button class="btn btn-ghost" type="button" data-action="toggle-chat">${icon('drop')}Gotita</button>
+        </div>
+      </div>
+      ${!d.shift_open ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>No hay turno abierto.</strong> Abre la caja para poder vender.</span><button class="btn btn-sm btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button></div>` : ''}
+      <div class="pos-grid">
+        <div class="stack">
+          <section class="pos-fuels reveal" style="--i:1" role="group" aria-label="Elige combustible">
+            ${state.products.map(posFuelHTML).join('')}
+          </section>
+          <section class="panel reveal" style="--i:3">
+            <div class="panel-head"><h2>Últimas ventas</h2><span class="hint">${state.sales.length} venta${state.sales.length === 1 ? '' : 's'}</span></div>
+            ${salesTableHTML(state.sales.slice(0, 8), true)}
+          </section>
+        </div>
+        <section class="panel pos-ticket reveal" style="--i:2">
+          <div class="panel-head"><h2>Nueva venta</h2><span class="hint">${esc(product.tag)} · ${esc(product.unit)}</span></div>
+          <form data-form="sale" id="saleForm" autocomplete="off" novalidate>
+            ${saleModeHTML(product)}
+            <div id="saleValueField">${saleValueFieldHTML(product)}</div>
+            <div class="keypad" role="group" aria-label="Teclado numérico">
+              ${keys.map((k) => `<button class="key" type="button" data-action="keypad" data-key="${k}">${k}</button>`).join('')}
+              <button class="key key--soft" type="button" data-action="keypad" data-key="clear">C</button>
+              <button class="key" type="button" data-action="keypad" data-key="0">0</button>
+              <button class="key key--soft" type="button" data-action="keypad" data-key="del" aria-label="Borrar último dígito">⌫</button>
+            </div>
+            ${saleCommonFieldsHTML(product, true)}
+            ${salePreviewHTML(product)}
+            <button class="btn btn-primary btn-block pos-submit" id="saleSubmit" type="submit">${icon('check')}Registrar venta</button>
+          </form>
+        </section>
+      </div>`;
+  }
+  function adminVentasHTML(d) {
+    const sales = state.sales;
+    return `
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Caja · mostrador y surtidor</p>
+          <h1>Punto de <em>venta</em></h1>
+          <p class="page-desc">Registra despachos de combustible. El stock, la cartera y la caja se actualizan al instante.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="go" data-route="turnos">${icon('wallet')}Turnos y caja</button>
+        </div>
+      </div>
+      ${!d.shift_open ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>No hay turno abierto.</strong> Abre la caja para poder registrar ventas.</span><button class="btn btn-sm btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button></div>` : ''}
+      <div class="sale-grid">
+        <section class="panel reveal" style="--i:1">
+          <div class="panel-head"><h2>Nueva venta</h2><span class="hint">${d.shift_open ? `Turno #${d.shift_id} · ${esc(oneLine(d.shift_operator, 18))}` : 'Caja cerrada'}</span></div>
+          <div id="saleFormWrap">${saleFormHTML()}</div>
+        </section>
+        <section class="panel reveal" style="--i:2">
+          <div class="panel-head"><h2>Historial reciente</h2><span class="hint">${sales.length} venta${sales.length === 1 ? '' : 's'}</span></div>
+          ${salesTableHTML(sales, false)}
+        </section>
+      </div>`;
+  }
+  function paintVentas() {
+    const d = state.dashboard;
+    if (!d) return;
+    normalizeSaleDraft();
+    setView(state.role === 'operador' ? posHTML(d) : adminVentasHTML(d));
+    updateSalePreview();
+  }
+  RENDERERS.ventas = async (token) => {
+    const [products, pumps, customers, sales, d] = await Promise.all([
+      api('/api/products'), api('/api/pumps'), api('/api/customers'), api('/api/sales'), api('/api/dashboard'),
+    ]);
+    if (token !== state.renderToken) return;
+    state.products = products; state.pumps = pumps; state.customers = customers; state.sales = sales; state.dashboard = d;
+    ensureStation();
+    renderShellShift();
+    paintVentas();
+  };
+
+  /* ---------- view: tanques ---------- */
+  RENDERERS.tanques = async (token) => {
+    const [products, refills, d] = await Promise.all([api('/api/products'), api('/api/refills'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.products = products; state.refills = refills; state.dashboard = d;
+    renderShellShift();
+    const tanks = products.filter((p) => p.tank_code);
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Inventario · aforo y descargas</p>
+          <h1>Tanques y <em>aforo</em></h1>
+          <p class="page-desc">Nivel en tiempo real de cada tanque. Registra las descargas de carrotanque para mantener el stock al día.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" type="button" data-action="refill-modal">${icon('download')}Registrar descarga</button>
+        </div>
+      </div>
+      ${tanks.length ? `<div class="tank-grid">${tanks.map((t, i) => {
+        const pct = levelOf(t);
+        const low = t.min_stock_centi > 0 && t.stock_centi <= t.min_stock_centi;
+        const reserve = !low && pct <= 30;
+        const badge = low ? '<span class="badge badge-alert">Nivel crítico</span>' : (reserve ? '<span class="badge badge-plin">Reserva</span>' : '<span class="badge badge-open">Óptimo</span>');
+        return `<article class="tank-card ${toneOf(t.color)} reveal${low ? ' is-low' : ''}" style="--i:${i + 1}">
+          <div class="tank-card-top">
+            <div><span class="tag tag--${esc(t.color)}">${esc(t.tank_code)} · ${esc(t.tag)}</span><h3>${esc(t.name)}</h3></div>
+            <div class="tank-card-pct">${Math.round(pct)}<small>%</small></div>
+          </div>
+          <div class="bar bar--lg ${toneOf(t.color)}${low ? ' is-low' : ''}" role="img" aria-label="${Math.round(pct)}% de nivel"><i style="--w:${pct}%"></i></div>
+          <div class="tank-card-meta"><span><b style="color:var(--ink)">${qty(t.stock_centi, t.unit)}</b> de ${qty(t.capacity_centi, t.unit)}</span><span>${money(t.price_cents)} / ${esc(t.unit)}</span></div>
+          <div class="tank-card-foot">
+            <span>Mínimo <b>${qty(t.min_stock_centi, t.unit)}</b> · ${badge}</span>
+            <button class="panel-link" type="button" data-action="refill-modal" data-id="${t.id}">Descargar</button>
+          </div>
+        </article>`;
+      }).join('')}</div>` : emptyState('Sin tanques', 'No hay combustibles con tanque asignado.', 'tank')}
+      <section class="panel reveal" style="--i:5">
+        <div class="panel-head"><h2>Descargas recientes</h2><span class="hint">${refills.length} registro${refills.length === 1 ? '' : 's'}</span></div>
+        ${refills.length ? `<div class="table-wrap"><table class="data">
+          <thead><tr><th>Recibo</th><th>Fecha</th><th>Producto</th><th class="num">Cantidad</th><th class="num">Costo unit.</th><th class="num">Total</th><th>Proveedor / guía</th></tr></thead>
+          <tbody>${refills.map((r) => `<tr>
+            <td><strong>#${r.id}</strong></td>
+            <td class="nowrap muted">${esc(fmtDT(r.created_at))}</td>
+            <td><div class="cell-main"><strong>${esc(r.product_name)}</strong></div></td>
+            <td class="num">${qty(r.quantity_centi, r.unit)}</td>
+            <td class="num muted">${money(r.unit_cost_cents)}</td>
+            <td class="num cell-amt">${money(r.total_cents)}</td>
+            <td>${esc(r.supplier)}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>` : emptyState('Sin descargas', 'Cuando registres una descarga de carrotanque aparecerá aquí.', 'download')}
+      </section>
+    `);
+  };
+  function openRefillModal(productId = 0) {
+    const tanks = state.products.filter((p) => p.tank_code);
+    if (!tanks.length) { toast('No hay tanques disponibles', 'error'); return; }
+    const sel = tanks.find((t) => t.id === Number(productId)) || tanks[0];
+    openModal(modalShell('Registrar descarga', 'Suma stock al tanque y deja constancia del costo y proveedor.', `
+      <form data-form="refill" id="refillForm" autocomplete="off" novalidate>
+        <div class="field">
+          <label class="lbl" for="refillProduct">Tanque / producto</label>
+          <select class="input" id="refillProduct" name="product_id">
+            ${tanks.map((t) => `<option value="${t.id}"${t.id === sel.id ? ' selected' : ''}>${esc(t.name)} · ${esc(t.tank_code)} (${qtyShort(t.stock_centi, t.unit)} / ${qtyShort(t.capacity_centi, t.unit)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label class="lbl" for="refillQty">Cantidad <span class="opt" id="refillUnitLbl">· ${esc(sel.unit)}</span></label>
+            <div class="input-affix"><span id="refillUnit">${esc(sel.unit)}</span><input class="input" id="refillQty" name="quantity" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" placeholder="0.00" autocomplete="off"></div>
+          </div>
+          <div class="field">
+            <label class="lbl" for="refillCost">Costo por ${esc(sel.unit)}</label>
+            <div class="input-affix"><span>S/</span><input class="input" id="refillCost" name="unit_cost" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" placeholder="0.00" autocomplete="off"></div>
+          </div>
+        </div>
+        <div class="field">
+          <label class="lbl" for="refillSupplier">Proveedor o guía de descarga</label>
+          <input class="input" id="refillSupplier" name="supplier" type="text" maxlength="80" data-filter="supplier" placeholder="Ej. Petroperú · guía 004-8821" autocomplete="off">
+        </div>
+        <div class="preview" id="refillPreview" aria-live="polite">
+          <div class="preview-main" id="refillPreviewMain">Nuevo nivel: —</div>
+          <div class="preview-sub" id="refillPreviewSub">Ingresa la cantidad descargada para ver el nivel resultante.</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="refillSubmit" type="submit">${icon('check')}Registrar descarga</button>
+        </div>
+      </form>
+    `));
+    updateRefillPreview();
+  }
+  function updateRefillPreview() {
+    const form = $('#refillForm');
+    if (!form) return;
+    const product = state.products.find((p) => p.id === Number(($('#refillProduct') || {}).value));
+    const box = $('#refillPreview'); const main = $('#refillPreviewMain'); const sub = $('#refillPreviewSub'); const btn = $('#refillSubmit');
+    if (!product || !box || !main || !sub || !btn) return;
+    const uh = $('#refillUnit'); const ul = $('#refillUnitLbl');
+    if (uh) uh.textContent = product.unit;
+    if (ul) ul.textContent = '· ' + product.unit;
+    const qtyCenti = parseQty(($('#refillQty') || {}).value);
+    const cost = parseMoney(($('#refillCost') || {}).value);
+    const supplierRaw = String(($('#refillSupplier') || {}).value || '');
+    const supplier = supplierRaw.trim();
+    const qtyOk = Number.isFinite(qtyCenti) && qtyCenti > 0;
+    const costOk = Number.isFinite(cost) && cost >= 0;
+    const supplierOk = validSupplier(supplier);
+    setInvalid($('#refillQty', form), !qtyOk);
+    setInvalid($('#refillCost', form), !costOk || cost > MAX_MONEY_CENTS);
+    setInvalid($('#refillSupplier', form), supplierRaw.length > 0 && !supplierOk);
+    const bad = [];
+    if (!qtyOk) bad.push('Ingresa una cantidad mayor que cero.');
+    else if (qtyCenti > MAX_MONEY_CENTS) bad.push('La cantidad es demasiado grande (máx. 100,000.00).');
+    else if (product.stock_centi + qtyCenti > product.capacity_centi) bad.push(`Excede la capacidad por ${qty(product.stock_centi + qtyCenti - product.capacity_centi, product.unit)}.`);
+    if (!costOk) bad.push('Ingresa un costo unitario válido.');
+    else if (cost > MAX_MONEY_CENTS) bad.push('El costo es demasiado alto (máx. S/ 100,000.00).');
+    if (!supplier) bad.push('Indica el proveedor o guía de descarga.');
+    else if (!supplierOk) bad.push('Escribe un proveedor o guía válido (mín. 3 caracteres con letras).');
+    const validCost = costOk && cost <= MAX_MONEY_CENTS;
+    const validQty = qtyOk && qtyCenti <= MAX_MONEY_CENTS;
+    const total = validCost && validQty ? Math.floor((cost * qtyCenti) / 100) : 0;
+    const newStock = validQty ? product.stock_centi + qtyCenti : product.stock_centi;
+    const pct = product.capacity_centi > 0 ? Math.round((newStock * 100) / product.capacity_centi) : 0;
+    box.classList.toggle('is-bad', bad.length > 0);
+    if (bad.length) {
+      main.textContent = 'Revisa la descarga';
+      sub.textContent = bad[0];
+    } else if (!validQty) {
+      main.textContent = `Nivel actual: ${Math.round(levelOf(product))}%`;
+      sub.textContent = `${qty(product.stock_centi, product.unit)} de ${qty(product.capacity_centi, product.unit)} · costo total ${money(0)}`;
+    } else {
+      main.textContent = `Nuevo nivel: ${pct}%`;
+      sub.textContent = `${qty(product.stock_centi, product.unit)} + ${qty(qtyCenti, product.unit)} = ${qty(newStock, product.unit)} de ${qty(product.capacity_centi, product.unit)} · costo total ${money(total)}`;
+    }
+    btn.disabled = bad.length > 0;
+  }
+  async function submitRefill(form) {
+    const fd = new FormData(form);
+    const productId = Number(fd.get('product_id') || 0);
+    const qtyCenti = parseQty(fd.get('quantity'));
+    const cost = parseMoney(fd.get('unit_cost'));
+    const supplier = String(fd.get('supplier') || '').trim();
+    if (!Number.isFinite(qtyCenti) || qtyCenti <= 0) throw new Error('La cantidad debe ser mayor que cero');
+    if (qtyCenti > MAX_MONEY_CENTS) throw new Error('La cantidad es demasiado grande');
+    if (!Number.isFinite(cost) || cost < 0) throw new Error('El costo no puede ser negativo');
+    if (cost > MAX_MONEY_CENTS) throw new Error('El costo es demasiado alto');
+    if (!supplier) throw new Error('Indica el proveedor o guía de descarga');
+    if (!validSupplier(supplier)) throw new Error('Escribe un proveedor o guía válido');
+    const product = state.products.find((p) => p.id === productId);
+    const btn = $('#refillSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Registrando…'; }
+    try {
+      const updated = await api('/api/refills', { method: 'POST', body: { product_id: productId, quantity_centi: qtyCenti, unit_cost_cents: cost, supplier } });
+      toast(`Descarga registrada · ${updated.name} al ${Math.round(levelOf(updated))}%`);
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      toast(err.message || 'No se pudo registrar la descarga', 'error');
+      updateRefillPreview();
+    }
+  }
+
+  /* ---------- view: productos ---------- */
+  RENDERERS.productos = async (token) => {
+    const [products, d] = await Promise.all([api('/api/products'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.products = products; state.dashboard = d;
+    renderShellShift();
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Catálogo · combustibles y precios</p>
+          <h1>Combustibles y <em>precios</em></h1>
+          <p class="page-desc">Precios vigentes por galón o metro cúbico. El cambio de precio aplica solo a las ventas nuevas.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="go" data-route="tanques">${icon('tank')}Ver tanques</button>
+        </div>
+      </div>
+      <section class="panel reveal" style="--i:1">
+        <div class="panel-head"><h2>Lista de precios</h2><span class="hint">${products.length} combustible${products.length === 1 ? '' : 's'}</span></div>
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>Producto</th><th class="num">Precio</th><th>Stock / nivel</th><th class="num">Mínimo</th><th>Tanque</th><th></th></tr></thead>
+          <tbody>${products.map((p) => {
+            const pct = levelOf(p);
+            const low = p.min_stock_centi > 0 && p.stock_centi <= p.min_stock_centi;
+            return `<tr>
+              <td><div class="cell-main"><strong>${esc(p.name)}</strong><span class="tag tag--${esc(p.color)}">${esc(p.tag)}</span></div></td>
+              <td class="num"><strong>${money(p.price_cents)}</strong><span class="cell-sub">por ${esc(p.unit)}</span></td>
+              <td>
+                <div class="cell-main"><strong>${qty(p.stock_centi, p.unit)}</strong>${low ? '<span class="badge badge-alert">Bajo mínimo</span>' : ''}</div>
+                <div class="bar ${toneOf(p.color)}${low ? ' is-low' : ''}" style="margin-top:7px;max-width:150px"><i style="--w:${pct}%"></i></div><span class="cell-sub">${Math.round(pct)}% de ${qty(p.capacity_centi, p.unit)}</span>
+              </td>
+              <td class="num muted">${qty(p.min_stock_centi, p.unit)}</td>
+              <td class="nowrap muted">${p.tank_code ? esc(p.tank_code) : '—'}</td>
+              <td class="num"><button class="btn btn-soft btn-sm" type="button" data-action="price-modal" data-id="${p.id}">Cambiar precio</button></td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>
+      </section>
+    `);
+  };
+  function openPriceModal(productId) {
+    const p = state.products.find((x) => x.id === Number(productId));
+    if (!p) { toast('Producto no encontrado', 'error'); return; }
+    openModal(modalShell('Cambiar precio', `${esc(p.name)} · ${esc(p.tag)} · por ${esc(p.unit)}`, `
+      <form data-form="price" id="priceForm" autocomplete="off" novalidate>
+        <input type="hidden" name="product_id" value="${p.id}">
+        <div class="field">
+          <label class="lbl" for="priceInput">Nuevo precio (S/)</label>
+          <div class="input-affix"><span>S/</span><input class="input" id="priceInput" name="price" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${(p.price_cents / 100).toFixed(2)}" autocomplete="off"></div>
+        </div>
+        <div class="preview" id="pricePreview" aria-live="polite">
+          <div class="preview-main" id="pricePreviewMain">${money(p.price_cents)} <small style="font-family:var(--f-body);font-size:12px;color:var(--ink-2)">/ ${esc(p.unit)}</small></div>
+          <div class="preview-sub" id="pricePreviewSub">Precio actual ${money(p.price_cents)} por ${esc(p.unit)}.</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="priceSubmit" type="submit">${icon('check')}Guardar precio</button>
+        </div>
+      </form>
+    `));
+    updatePricePreview();
+  }
+  function updatePricePreview() {
+    const form = $('#priceForm');
+    if (!form) return;
+    const pid = Number(($('[name="product_id"]', form) || {}).value || 0);
+    const p = state.products.find((x) => x.id === pid);
+    const box = $('#pricePreview'); const main = $('#pricePreviewMain'); const sub = $('#pricePreviewSub'); const btn = $('#priceSubmit');
+    if (!p || !box || !main || !sub || !btn) return;
+    const priceInput = $('#priceInput', form);
+    const cents = parseMoney(priceInput ? priceInput.value : '');
+    const empty = !priceInput || priceInput.value.trim() === '';
+    const bad = !Number.isFinite(cents) || cents <= 0;
+    const tooHigh = !bad && cents > MAX_MONEY_CENTS;
+    setInvalid(priceInput, bad || tooHigh);
+    box.classList.toggle('is-bad', bad || tooHigh);
+    if (bad || tooHigh) {
+      main.textContent = 'Precio no válido';
+      sub.textContent = empty ? 'Ingresa un precio mayor que cero.' : (tooHigh ? 'El precio es demasiado alto (máx. S/ 100,000.00).' : 'Ingresa un monto mayor que cero.');
+      btn.disabled = true;
+      return;
+    }
+    const diff = cents - p.price_cents;
+    const pct = p.price_cents > 0 ? (diff * 100) / p.price_cents : 0;
+    const sign = diff > 0 ? '+' : '−';
+    const absPct = Math.abs(pct).toLocaleString('es-PE', { maximumFractionDigits: 1 });
+    main.innerHTML = `${money(cents)} <small style="font-family:var(--f-body);font-size:12px;color:var(--ink-2)">/ ${esc(p.unit)}</small>`;
+    sub.textContent = diff === 0 ? 'Es el mismo precio actual.' : `${sign}${money(Math.abs(diff))} (${sign}${absPct}%) respecto a ${money(p.price_cents)}.`;
+    btn.disabled = false;
+  }
+  async function submitPrice(form) {
+    const fd = new FormData(form);
+    const productId = Number(fd.get('product_id') || 0);
+    const cents = parseMoney(fd.get('price'));
+    if (!Number.isFinite(cents) || cents <= 0) throw new Error('El precio debe ser mayor que cero');
+    if (cents > MAX_MONEY_CENTS) throw new Error('El precio es demasiado alto');
+    const p = state.products.find((x) => x.id === productId);
+    const btn = $('#priceSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+    try {
+      const updated = await api('/api/products/price', { method: 'POST', body: { product_id: productId, price_cents: cents } });
+      toast(`Precio de ${updated.name} actualizado a ${money(updated.price_cents)}`);
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      toast(err.message || 'No se pudo actualizar el precio', 'error');
+      updatePricePreview();
+    }
+  }
+
+  /* ---------- view: turnos ---------- */
+  RENDERERS.turnos = async (token) => {
+    const [shifts, d] = await Promise.all([api('/api/shifts'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.shifts = shifts; state.dashboard = d;
+    renderShellShift();
+    const current = d.shift_open ? `
+      <section class="panel shift-card reveal" style="--i:1">
+        <div class="panel-head"><h2>Turno abierto</h2><span class="badge badge-open">#${d.shift_id} · En curso</span></div>
+        <div class="shift-op"><strong>${esc(d.shift_operator)}</strong><span class="tag tag--yellow">Desde ${esc(fmtDT(d.shift_opened_at))}</span></div>
+        <p class="shift-meta">La caja esperada suma el fondo inicial y las ventas en efectivo del turno. El efectivo recibido y el vuelto entregado quedan registrados por venta.</p>
+        <div class="stat-grid">
+          <div class="stat"><span>Fondo inicial</span><strong>${money(d.shift_opening_cash_cents)}</strong></div>
+          <div class="stat"><span>Ventas en efectivo</span><strong>${money(d.shift_cash_sales_cents)}</strong></div>
+          <div class="stat"><span>Efectivo recibido</span><strong>${money(d.shift_cash_received_cents)}</strong></div>
+          <div class="stat"><span>Vuelto entregado</span><strong>${money(d.shift_change_cents)}</strong></div>
+          <div class="stat"><span>Caja esperada</span><strong>${money(d.shift_expected_cash_cents)}</strong></div>
+          <div class="stat"><span>Ventas totales</span><strong>${money(d.shift_total_sales_cents)}</strong></div>
+          <div class="stat"><span>Tickets</span><strong>${d.shift_sales_count}</strong></div>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" type="button" data-action="close-shift-modal">Cerrar caja</button>
+          <button class="btn btn-ghost" type="button" data-action="go" data-route="ventas">Ir a ventas</button>
+        </div>
+      </section>` : `
+      <section class="panel reveal" style="--i:1">
+        <div class="panel-head"><h2>Caja cerrada</h2><span class="badge badge-closed">Sin turno</span></div>
+        ${emptyState('No hay turno abierto', 'Abre un turno con el nombre del operador y el fondo inicial para comenzar a vender.', 'wallet')}
+        <div class="page-actions" style="margin-top:16px;justify-content:center">
+          <button class="btn btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button>
+        </div>
+      </section>`;
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Operación · caja y arqueo</p>
+          <h1>Turnos y <em>caja</em></h1>
+          <p class="page-desc">Controla el fondo, las ventas en efectivo y la diferencia al cierre de cada turno.</p>
+        </div>
+        <div class="page-actions">
+          ${d.shift_open
+            ? `<button class="btn btn-primary" type="button" data-action="close-shift-modal">${icon('check')}Cerrar caja</button>`
+            : `<button class="btn btn-primary" type="button" data-action="open-shift-modal">${icon('plus')}Abrir turno</button>`}
+        </div>
+      </div>
+      ${current}
+      <section class="panel reveal" style="--i:2;margin-top:16px">
+        <div class="panel-head"><h2>Historial de turnos</h2><span class="hint">${shifts.length} turno${shifts.length === 1 ? '' : 's'}</span></div>
+        ${shifts.length ? `<div class="table-wrap"><table class="data">
+          <thead><tr><th>Turno</th><th>Operador</th><th>Apertura</th><th>Cierre</th><th class="num">Fondo</th><th class="num">Ventas</th><th class="num">Esperado</th><th class="num">Contado</th><th class="num">Diferencia</th><th>Estado</th></tr></thead>
+          <tbody>${shifts.map((s) => {
+            const open = s.status === 'open';
+            const diffCls = s.difference_cents < 0 ? 'neg' : (s.difference_cents > 0 ? 'pos' : 'muted');
+            return `<tr>
+              <td><strong>#${s.id}</strong></td>
+              <td><strong>${esc(s.operator)}</strong></td>
+              <td class="nowrap muted">${esc(fmtDT(s.opened_at))}</td>
+              <td class="nowrap muted">${open ? '—' : esc(fmtDT(s.closed_at))}</td>
+              <td class="num">${money(s.opening_cash_cents)}</td>
+              <td class="num">${money(s.total_sales_cents)}<span class="cell-sub">${s.sales_count} ventas</span></td>
+              <td class="num">${open ? '—' : money(s.expected_cash_cents)}</td>
+              <td class="num">${open ? '—' : money(s.closing_cash_cents)}</td>
+              <td class="num ${open ? 'muted' : diffCls}">${open ? '—' : `<strong>${signedMoney(s.difference_cents)}</strong>`}</td>
+              <td>${open ? '<span class="badge badge-open">Abierto</span>' : '<span class="badge badge-closed">Cerrado</span>'}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>` : emptyState('Sin turnos', 'Abre el primer turno para empezar.', 'wallet')}
+      </section>
+    `);
+  };
+  function openShiftModal() {
+    const suggested = (state.shifts[0] && state.shifts[0].operator) || '';
+    openModal(modalShell('Abrir turno', 'Define quién atiende la caja y con cuánto efectivo arranca.', `
+      <form data-form="open-shift" id="openShiftForm" autocomplete="off" novalidate>
+        <div class="field">
+          <label class="lbl" for="openOperator">Operador</label>
+          <input class="input" id="openOperator" name="operator" type="text" maxlength="60" data-filter="name" value="${esc(suggested)}" placeholder="Ej. Ana Torres" autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="lbl" for="openCash">Fondo inicial de caja (S/)</label>
+          <div class="input-affix"><span>S/</span><input class="input" id="openCash" name="opening_cash" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="250.00" autocomplete="off"></div>
+        </div>
+        <div class="preview" id="openShiftPreview" aria-live="polite">
+          <div class="preview-main" id="openShiftPreviewMain">Fondo S/ 250.00</div>
+          <div class="preview-sub" id="openShiftPreviewSub">Será la base para calcular la caja esperada al cierre.</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="openShiftSubmit" type="submit">${icon('check')}Abrir turno</button>
+        </div>
+      </form>
+    `));
+    updateOpenShiftPreview();
+  }
+  function updateOpenShiftPreview() {
+    const form = $('#openShiftForm');
+    if (!form) return;
+    const opInput = $('#openOperator', form);
+    const cashInput = $('#openCash', form);
+    const operatorRaw = String(opInput ? opInput.value : '');
+    const operator = operatorRaw.trim();
+    const cash = parseMoney(cashInput ? cashInput.value : '');
+    const box = $('#openShiftPreview'); const main = $('#openShiftPreviewMain'); const sub = $('#openShiftPreviewSub'); const btn = $('#openShiftSubmit');
+    if (!box || !main || !sub || !btn) return;
+    const opOk = validOperator(operator);
+    const cashBad = !Number.isFinite(cash) || cash < 0;
+    const cashHigh = !cashBad && cash > MAX_CASH_CENTS;
+    setInvalid(opInput, operatorRaw.length > 0 ? !opOk : false);
+    setInvalid(cashInput, cashBad || cashHigh);
+    const bad = [];
+    if (!operator) bad.push('Escribe el nombre del operador.');
+    else if (!opOk) bad.push('Nombre de operador no válido (mín. 3 letras).');
+    if (cashBad) bad.push('El fondo de caja no puede ser negativo.');
+    else if (cashHigh) bad.push('El fondo de caja es demasiado alto.');
+    box.classList.toggle('is-bad', bad.length > 0);
+    if (bad.length) {
+      main.textContent = 'Faltan datos';
+      sub.textContent = bad[0];
+      btn.disabled = true;
+      return;
+    }
+    main.textContent = `Fondo ${money(cash)}`;
+    sub.textContent = `${operator} abrirá el turno con ${money(cash)} en caja.`;
+    btn.disabled = false;
+  }
+  async function submitOpenShift(form) {
+    const fd = new FormData(form);
+    const operator = String(fd.get('operator') || '').trim();
+    const cash = parseMoney(fd.get('opening_cash'));
+    if (!operator) throw new Error('Escribe el nombre del operador');
+    if (!validOperator(operator)) throw new Error('Nombre de operador no válido (mínimo 3 letras)');
+    if (!Number.isFinite(cash) || cash < 0) throw new Error('El fondo de caja no puede ser negativo');
+    if (cash > MAX_CASH_CENTS) throw new Error('El fondo de caja es demasiado alto');
+    const btn = $('#openShiftSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Abriendo…'; }
+    try {
+      const shift = await api('/api/shifts/open', { method: 'POST', body: { operator, opening_cash_cents: cash } });
+      toast(`Turno #${shift.id} abierto para ${shift.operator}`);
+      closeModal();
+      await renderRoute();
+    } catch (err) {
+      toast(err.message || 'No se pudo abrir el turno', 'error');
+      updateOpenShiftPreview();
+    }
+  }
+  function openCloseShiftModal() {
+    const d = state.dashboard;
+    if (!d || !d.shift_open) { toast('No hay turno abierto para cerrar', 'error'); return; }
+    openModal(modalShell('Cerrar caja', `Turno #${d.shift_id} · ${esc(d.shift_operator)} · abierto ${esc(fmtDT(d.shift_opened_at))}`, `
+      <form data-form="close-shift" id="closeShiftForm" autocomplete="off" novalidate>
+        <div class="stat-grid" style="margin-top:0">
+          <div class="stat"><span>Fondo inicial</span><strong>${money(d.shift_opening_cash_cents)}</strong></div>
+          <div class="stat"><span>Efectivo ventas</span><strong>${money(d.shift_cash_sales_cents)}</strong></div>
+          <div class="stat"><span>Efectivo recibido</span><strong>${money(d.shift_cash_received_cents)}</strong></div>
+          <div class="stat"><span>Vuelto entregado</span><strong>${money(d.shift_change_cents)}</strong></div>
+          <div class="stat"><span>Caja esperada</span><strong>${money(d.shift_expected_cash_cents)}</strong></div>
+        </div>
+        <div class="field">
+          <label class="lbl" for="closeCash">Efectivo contado en caja (S/)</label>
+          <div class="input-affix"><span>S/</span><input class="input" id="closeCash" name="closing_cash" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${(d.shift_expected_cash_cents / 100).toFixed(2)}" autocomplete="off"></div>
+        </div>
+        <div class="preview" id="closeShiftPreview" aria-live="polite">
+          <div class="preview-main" id="closeShiftPreviewMain">Diferencia S/ 0.00</div>
+          <div class="preview-sub" id="closeShiftPreviewSub">Caja cuadrada.</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="closeShiftSubmit" type="submit">${icon('check')}Cerrar turno</button>
+        </div>
+      </form>
+    `));
+    updateCloseShiftPreview();
+  }
+  function updateCloseShiftPreview() {
+    const d = state.dashboard;
+    const form = $('#closeShiftForm');
+    if (!d || !form) return;
+    const closeInput = $('#closeCash', form);
+    const closing = parseMoney(closeInput ? closeInput.value : '');
+    const box = $('#closeShiftPreview'); const main = $('#closeShiftPreviewMain'); const sub = $('#closeShiftPreviewSub'); const btn = $('#closeShiftSubmit');
+    if (!box || !main || !sub || !btn) return;
+    const invalid = !Number.isFinite(closing) || closing < 0;
+    const tooHigh = !invalid && closing > MAX_CASH_CENTS;
+    setInvalid(closeInput, invalid || tooHigh);
+    if (invalid || tooHigh) {
+      box.classList.add('is-bad');
+      main.textContent = 'Monto no válido';
+      sub.textContent = tooHigh ? 'El efectivo contado es demasiado alto.' : 'El efectivo contado no puede ser negativo.';
+      btn.disabled = true;
+      return;
+    }
+    const diff = closing - d.shift_expected_cash_cents;
+    box.classList.toggle('is-bad', diff < 0);
+    if (diff === 0) {
+      main.textContent = 'Diferencia S/ 0.00';
+      sub.textContent = 'Caja cuadrada. El turno se cerrará sin faltante ni sobrante.';
+    } else if (diff < 0) {
+      main.textContent = `Faltante ${money(-diff)}`;
+      sub.textContent = `Contaste ${money(closing)} y se esperaban ${money(d.shift_expected_cash_cents)}.`;
+    } else {
+      main.textContent = `Sobrante ${money(diff)}`;
+      sub.textContent = `Contaste ${money(closing)} y se esperaban ${money(d.shift_expected_cash_cents)}.`;
+    }
+    btn.disabled = false;
+  }
+  async function submitCloseShift(form) {
+    const fd = new FormData(form);
+    const closing = parseMoney(fd.get('closing_cash'));
+    if (!Number.isFinite(closing) || closing < 0) throw new Error('El efectivo contado no puede ser negativo');
+    if (closing > MAX_CASH_CENTS) throw new Error('El efectivo contado es demasiado alto');
+    const btn = $('#closeShiftSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Cerrando…'; }
+    try {
+      const shift = await api('/api/shifts/close', { method: 'POST', body: { closing_cash_cents: closing } });
+      const diffText = shift.difference_cents === 0
+        ? 'caja cuadrada'
+        : (shift.difference_cents < 0 ? `faltante ${money(-shift.difference_cents)}` : `sobrante ${money(shift.difference_cents)}`);
+      toast(`Turno #${shift.id} cerrado · ${diffText}`);
+      closeModal();
+      await renderRoute();
+    } catch (err) {
+      toast(err.message || 'No se pudo cerrar el turno', 'error');
+      updateCloseShiftPreview();
+    }
+  }
+
+  /* ---------- view: clientes ---------- */
+  RENDERERS.clientes = async (token) => {
+    const [customers, d] = await Promise.all([api('/api/customers'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.customers = customers; state.dashboard = d;
+    renderShellShift();
+    const totalDebt = customers.reduce((a, c) => a + c.balance_cents, 0);
+    const totalLimit = customers.reduce((a, c) => a + c.credit_limit_cents, 0);
+    const available = customers.reduce((a, c) => a + Math.max(0, c.credit_limit_cents - c.balance_cents), 0);
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Cartera · crédito y cobranzas</p>
+          <h1>Clientes y <em>cartera</em></h1>
+          <p class="page-desc">Empresas y flotas con línea de crédito. Registra pagos y vigila quién se acerca a su límite.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" type="button" data-action="customer-modal">${icon('plus')}Nuevo cliente</button>
+        </div>
+      </div>
+      <div class="kpis">
+        ${kpiHTML({ tone: 'yellow', tag: 'Cartera por cobrar', ico: 'coins', value: money(totalDebt), sub: `<b>${customers.filter((c) => c.balance_cents > 0).length}</b> con deuda pendiente` }, 1)}
+        ${kpiHTML({ tone: 'lav', tag: 'Línea total otorgada', ico: 'card', value: money(totalLimit), sub: `<b>${customers.length}</b> cliente${customers.length === 1 ? '' : 's'} registrado${customers.length === 1 ? '' : 's'}` }, 2)}
+        ${kpiHTML({ tone: 'green', tag: 'Crédito disponible', ico: 'wallet', value: money(available), sub: 'Saldo libre para nuevas ventas' }, 3)}
+        ${kpiHTML({ tone: 'pink', tag: 'Uso de la cartera', ico: 'chart', value: `${totalLimit > 0 ? Math.round((totalDebt * 100) / totalLimit) : 0}<small>%</small>`, sub: 'De la línea total otorgada' }, 4)}
+      </div>
+      ${customers.length ? `<div class="cust-grid">${customers.map((c, i) => {
+        const used = c.credit_limit_cents > 0 ? Math.round((c.balance_cents * 100) / c.credit_limit_cents) : 0;
+        const near = c.credit_limit_cents > 0 && used >= 80;
+        const badge = c.credit_limit_cents <= 0
+          ? '<span class="badge badge-closed">Sin línea</span>'
+          : near ? '<span class="badge badge-alert">Límite alto</span>'
+            : (c.balance_cents > 0 ? '<span class="badge badge-credito">Con deuda</span>' : '<span class="badge badge-open">Sin deuda</span>');
+        return `<article class="cust-card reveal" style="--i:${i + 1}">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px">
+            <div><div class="cust-name">${esc(c.name)}</div><div class="cust-meta" style="margin-top:6px">Doc ${esc(c.document)}${c.plate ? ` · Placa ${esc(c.plate)}` : ''}</div></div>
+            ${badge}
+          </div>
+          <div>
+            <div class="cust-balance"><strong>${money(c.balance_cents)}</strong><span>de ${money(c.credit_limit_cents)}</span></div>
+            <div class="bar ${near ? 'tone-red' : 'tone-yellow'}" style="margin-top:10px" role="img" aria-label="${used}% de la línea usada"><i style="--w:${Math.min(100, Math.max(0, used))}%"></i></div>
+            <div class="cust-limit"><span>${used}% usado</span><span>Disponible ${money(Math.max(0, c.credit_limit_cents - c.balance_cents))}</span></div>
+          </div>
+          <div class="cust-foot">
+            <span class="cust-meta">Cliente desde ${esc(fmtDT(c.created_at).split(',')[0])}</span>
+            <button class="btn btn-soft btn-sm" type="button" data-action="pay-modal" data-id="${c.id}"${c.balance_cents <= 0 ? ' disabled' : ''}>Registrar pago</button>
+          </div>
+        </article>`;
+      }).join('')}</div>` : emptyState('Sin clientes', 'Registra tu primer cliente con línea de crédito.', 'users')}
+    `);
+  };
+  function openCustomerModal() {
+    openModal(modalShell('Nuevo cliente', 'Crea una cuenta de crédito para empresas o flotas.', `
+      <form data-form="customer" id="customerForm" autocomplete="off" novalidate>
+        <div class="field">
+          <label class="lbl" for="custName">Razón social o nombre</label>
+          <input class="input" id="custName" name="name" type="text" maxlength="80" data-filter="name" placeholder="Ej. Transportes Moche SAC" autocomplete="off">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label class="lbl" for="custDoc">Documento <span class="opt">· RUC o DNI</span></label>
+            <input class="input" id="custDoc" name="document" type="text" maxlength="11" data-filter="document" placeholder="20123456789" autocomplete="off" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label class="lbl" for="custPlate">Placa <span class="opt">· opcional</span></label>
+            <input class="input" id="custPlate" name="plate" type="text" maxlength="7" data-filter="plate" placeholder="T3B-912" autocomplete="off" autocapitalize="characters">
+          </div>
+        </div>
+        <div class="field">
+          <label class="lbl" for="custLimit">Línea de crédito (S/)</label>
+          <div class="input-affix"><span>S/</span><input class="input" id="custLimit" name="credit_limit" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="1000.00" autocomplete="off"></div>
+        </div>
+        <div class="preview" id="customerPreview" aria-live="polite">
+          <div class="preview-main" id="customerPreviewMain">Nuevo cliente</div>
+          <div class="preview-sub" id="customerPreviewSub">Completa los datos para crear la cuenta de crédito.</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="customerSubmit" type="submit">${icon('check')}Crear cliente</button>
+        </div>
+      </form>
+    `));
+    updateCustomerPreview();
+  }
+  function updateCustomerPreview() {
+    const form = $('#customerForm');
+    if (!form) return;
+    const nameInput = $('#custName', form); const docInput = $('#custDoc', form);
+    const plateInput = $('#custPlate', form); const limitInput = $('#custLimit', form);
+    const box = $('#customerPreview'); const main = $('#customerPreviewMain'); const sub = $('#customerPreviewSub'); const btn = $('#customerSubmit');
+    if (!box || !main || !sub || !btn) return;
+    const nameRaw = nameInput ? nameInput.value : '';
+    const name = nameRaw.trim();
+    const doc = docInput ? docInput.value.trim() : '';
+    const plate = plateInput ? plateInput.value.trim().toUpperCase() : '';
+    const limit = parseMoney(limitInput ? limitInput.value : '');
+    const nameBad = !validName(name);
+    const docBad = !validDocument(doc);
+    const plateBad = plate.length > 0 && !validPlate(plate);
+    const limitBad = !Number.isFinite(limit) || limit < 0;
+    const limitHigh = !limitBad && limit > MAX_CASH_CENTS;
+    setInvalid(nameInput, nameRaw.length > 0 && nameBad);
+    setInvalid(docInput, doc.length > 0 && docBad);
+    setInvalid(plateInput, plateBad);
+    setInvalid(limitInput, limitBad || limitHigh);
+    const bad = [];
+    if (!name) bad.push('El nombre es obligatorio.');
+    else if (!validName(name)) bad.push('El nombre debe tener entre 3 y 80 caracteres con letras.');
+    if (!doc) bad.push('El documento es obligatorio.');
+    else if (!validDocument(doc)) bad.push('El documento debe tener 8 dígitos (DNI) u 11 (RUC).');
+    if (plateBad) bad.push('Placa no válida: usa formato ABC-123.');
+    if (limitBad) bad.push('El límite de crédito no puede ser negativo.');
+    else if (limitHigh) bad.push('El límite de crédito es demasiado alto.');
+    box.classList.toggle('is-bad', bad.length > 0);
+    if (bad.length) {
+      main.textContent = 'Revisa los datos';
+      sub.textContent = bad[0];
+      btn.disabled = true;
+      return;
+    }
+    main.textContent = oneLine(name, 30);
+    sub.textContent = `Doc ${doc}${plate ? ` · Placa ${plate}` : ''} · Línea ${money(limit)}.`;
+    btn.disabled = false;
+  }
+  async function submitCustomer(form) {
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    const document = String(fd.get('document') || '').trim();
+    const plate = String(fd.get('plate') || '').trim().toUpperCase();
+    const limit = parseMoney(fd.get('credit_limit'));
+    if (!name) throw new Error('El nombre es obligatorio');
+    if (!validName(name)) throw new Error('El nombre debe tener al menos 3 letras');
+    if (!document) throw new Error('El documento es obligatorio');
+    if (!validDocument(document)) throw new Error('El documento debe tener 8 dígitos (DNI) u 11 (RUC)');
+    if (plate && !validPlate(plate)) throw new Error('Placa no válida (usa formato ABC-123)');
+    if (!Number.isFinite(limit) || limit < 0) throw new Error('El límite de crédito no puede ser negativo');
+    if (limit > MAX_CASH_CENTS) throw new Error('El límite de crédito es demasiado alto');
+    const btn = $('#customerSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Creando…'; }
+    try {
+      const c = await api('/api/customers', { method: 'POST', body: { name, document, plate, credit_limit_cents: limit } });
+      toast(`Cliente ${c.name} creado`);
+      closeModal();
+      await renderRoute();
+    } catch (err) {
+      toast(err.message || 'No se pudo crear el cliente', 'error');
+      updateCustomerPreview();
+    }
+  }
+  function openPayModal(customerId) {
+    const c = state.customers.find((x) => x.id === Number(customerId));
+    if (!c) { toast('Cliente no encontrado', 'error'); return; }
+    if (c.balance_cents <= 0) { toast('Este cliente no tiene deuda pendiente'); return; }
+    openModal(modalShell('Registrar pago', `${esc(c.name)} · deuda actual ${money(c.balance_cents)}`, `
+      <form data-form="pay" id="payForm" autocomplete="off" novalidate>
+        <input type="hidden" name="customer_id" value="${c.id}">
+        <div class="field">
+          <label class="lbl" for="payAmount">Monto del pago (S/)</label>
+          <div class="input-affix"><span>S/</span><input class="input" id="payAmount" name="amount" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${(c.balance_cents / 100).toFixed(2)}" autocomplete="off"></div>
+          <div class="chip-row">
+            <button class="chip" type="button" data-action="pay-full" data-id="${c.id}">Pagar deuda total</button>
+            <button class="chip" type="button" data-action="pay-half" data-id="${c.id}">Mitad</button>
+            <span class="chip-hint">Línea ${money(c.credit_limit_cents)}</span>
+          </div>
+        </div>
+        <div class="preview" id="payPreview" aria-live="polite">
+          <div class="preview-main" id="payPreviewMain">Deuda restante S/ 0.00</div>
+          <div class="preview-sub" id="payPreviewSub">Pago total de la deuda.</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="paySubmit" type="submit">${icon('check')}Registrar pago</button>
+        </div>
+      </form>
+    `));
+    updatePayPreview();
+  }
+  function updatePayPreview() {
+    const form = $('#payForm');
+    if (!form) return;
+    const cid = Number(($('[name="customer_id"]', form) || {}).value || 0);
+    const c = state.customers.find((x) => x.id === cid);
+    const box = $('#payPreview'); const main = $('#payPreviewMain'); const sub = $('#payPreviewSub'); const btn = $('#paySubmit');
+    if (!c || !box || !main || !sub || !btn) return;
+    const amountInput = $('#payAmount', form);
+    const amount = parseMoney(amountInput ? amountInput.value : '');
+    let bad = '';
+    if (!Number.isFinite(amount) || amount <= 0) bad = 'El pago debe ser mayor que cero.';
+    else if (amount > MAX_CASH_CENTS) bad = 'El pago es demasiado alto.';
+    else if (amount > c.balance_cents) bad = `El pago excede la deuda (${money(c.balance_cents)}).`;
+    setInvalid(amountInput, !!bad);
+    box.classList.toggle('is-bad', !!bad);
+    if (bad) {
+      main.textContent = 'Monto no válido';
+      sub.textContent = bad;
+      btn.disabled = true;
+      return;
+    }
+    const remaining = c.balance_cents - amount;
+    main.textContent = `Deuda restante ${money(remaining)}`;
+    sub.textContent = `${money(c.balance_cents)} − ${money(amount)}${remaining === 0 ? ' · deuda cancelada' : ''}`;
+    btn.disabled = false;
+  }
+  async function submitPay(form) {
+    const fd = new FormData(form);
+    const customerId = Number(fd.get('customer_id') || 0);
+    const amount = parseMoney(fd.get('amount'));
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error('El pago debe ser mayor que cero');
+    if (amount > MAX_CASH_CENTS) throw new Error('El pago es demasiado alto');
+    const btn = $('#paySubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Registrando…'; }
+    try {
+      const c = await api('/api/customers/pay', { method: 'POST', body: { customer_id: customerId, amount_cents: amount } });
+      toast(c.balance_cents === 0 ? `Pago registrado · ${c.name} canceló su deuda` : `Pago registrado · ${c.name} debe ${money(c.balance_cents)}`);
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      toast(err.message || 'No se pudo registrar el pago', 'error');
+      updatePayPreview();
+    }
+  }
+
+  /* ---------- view: reportes ---------- */
+  const SHARE_TONES = ['red', 'pink', 'yellow', 'lav', 'cream', 'green'];
+  RENDERERS.reportes = async (token) => {
+    const [r, d] = await Promise.all([api('/api/reports'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.report = r; state.dashboard = d;
+    renderShellShift();
+    const avg = r.total_count > 0 ? Math.round(r.total_sales_cents / r.total_count) : 0;
+    const total7 = r.total_sales_cents || 1;
+    const maxProd = Math.max(1, ...r.by_product.map((p) => p.total_cents));
+    const week = weekRows(r.by_day);
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Análisis · últimos 7 días</p>
+          <h1>Reportes del <em>grifo</em></h1>
+          <p class="page-desc">Ventas por producto, medios de pago y evolución diaria de los últimos siete días, cerrados a las 00:00 hora Perú.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="go" data-route="ventas">${icon('receipt')}Ver ventas</button>
+          <button class="btn btn-primary" type="button" data-action="toggle-chat">${icon('drop')}Preguntar a Gotita</button>
+        </div>
+      </div>
+      <div class="kpis">
+        ${kpiHTML({ tone: 'red', tag: 'Ventas 7 días', ico: 'receipt', value: money(r.total_sales_cents), sub: `<b>${r.total_count}</b> venta${r.total_count === 1 ? '' : 's'} registrada${r.total_count === 1 ? '' : 's'}` }, 1)}
+        ${kpiHTML({ tone: 'lav', tag: 'Volumen vendido', ico: 'fuel', value: `${qtyShort(r.total_volume_centi, '')}<small> gal eq.</small>`, sub: 'Combustible despachado en 7 días' }, 2)}
+        ${kpiHTML({ tone: 'pink', tag: 'Ticket promedio', ico: 'trend', value: money(avg), sub: 'Venta promedio del periodo' }, 3)}
+        ${kpiHTML({ tone: 'yellow', tag: 'Compras 7 días', ico: 'download', value: money(r.refills_total_cents), sub: `${r.refills.length} descarga${r.refills.length === 1 ? '' : 's'} reciente${r.refills.length === 1 ? '' : 's'}` }, 4)}
+      </div>
+      <div class="report-grid">
+        <section class="panel reveal" style="--i:1">
+          <div class="panel-head"><h2>Ventas por producto</h2><span class="hint">${r.by_product.length} producto${r.by_product.length === 1 ? '' : 's'}</span></div>
+          ${r.by_product.length ? r.by_product.map((p, i) => {
+            const w = Math.max(3, Math.round((p.total_cents * 100) / maxProd));
+            const share = ((p.total_cents * 100) / total7).toFixed(1);
+            return `<div class="share-row">
+              <div class="share-name"><strong>${esc(p.name)}</strong><span>${qty(p.quantity_centi, p.unit)} · ${esc(p.tag)}</span></div>
+              <div class="bar tone-${SHARE_TONES[i % SHARE_TONES.length]}"><i style="--w:${w}%"></i></div>
+              <div class="share-amt">${money(p.total_cents)}<small>${share}% del total</small></div>
+            </div>`;
+          }).join('') : emptyState('Sin ventas en 7 días', 'Cuando registres ventas verás aquí el ranking por producto.', 'chart')}
+        </section>
+        <section class="panel reveal" style="--i:2">
+          <div class="panel-head"><h2>Medios de pago</h2><span class="hint">${r.by_payment.length} medio${r.by_payment.length === 1 ? '' : 's'}</span></div>
+          ${r.by_payment.length ? r.by_payment.map((m, i) => {
+            const w = Math.max(3, Math.round((m.total_cents * 100) / total7));
+            const share = ((m.total_cents * 100) / total7).toFixed(1);
+            return `<div class="share-row">
+              <div class="share-name"><strong>${esc(payLabel(m.method))}</strong><span>${m.count} venta${m.count === 1 ? '' : 's'}</span></div>
+              <div class="bar tone-${SHARE_TONES[(i + 1) % SHARE_TONES.length]}"><i style="--w:${w}%"></i></div>
+              <div class="share-amt">${money(m.total_cents)}<small>${share}% del total</small></div>
+            </div>`;
+          }).join('') : emptyState('Sin pagos en 7 días', 'El mix de medios de pago aparecerá con las primeras ventas.', 'card')}
+        </section>
+      </div>
+      <section class="panel reveal" style="--i:3;margin-bottom:16px">
+        <div class="panel-head"><h2>Ventas por día</h2><span class="hint">Total ${money(r.total_sales_cents)}</span></div>
+        ${weekBarsHTML(week)}
+      </section>
+      <section class="panel reveal" style="--i:4">
+        <div class="panel-head"><h2>Descargas recientes</h2><span class="hint">Compras 7 días ${money(r.refills_total_cents)}</span></div>
+        ${r.refills.length ? `<div class="table-wrap"><table class="data">
+          <thead><tr><th>Recibo</th><th>Fecha</th><th>Producto</th><th class="num">Cantidad</th><th class="num">Costo unit.</th><th class="num">Total</th><th>Proveedor / guía</th></tr></thead>
+          <tbody>${r.refills.map((x) => `<tr>
+            <td><strong>#${x.id}</strong></td>
+            <td class="nowrap muted">${esc(fmtDT(x.created_at))}</td>
+            <td><strong>${esc(x.product_name)}</strong></td>
+            <td class="num">${qty(x.quantity_centi, x.unit)}</td>
+            <td class="num muted">${money(x.unit_cost_cents)}</td>
+            <td class="num cell-amt">${money(x.total_cents)}</td>
+            <td>${esc(x.supplier)}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>` : emptyState('Sin descargas recientes', 'Registra una descarga desde Tanques para verla aquí.', 'download')}
+      </section>
+    `);
+  };
+
+  /* ---------- assistant chat ---------- */
+  function renderChat() {
+    const c = state.chat;
+    const chat = $('#chat'), log = $('#chatLog'), suggest = $('#chatSuggest'), input = $('#chatInput');
+    if (!chat || !log || !suggest) return;
+    const typing = c.busy ? '<div class="msg msg-bot msg-typing" role="status" aria-label="Gotita está escribiendo"><i></i><i></i><i></i></div>' : '';
+    log.innerHTML = c.messages.map((m) => `<div class="msg msg-${m.role === 'user' ? 'user' : 'bot'}">${esc(m.text)}</div>`).join('') + typing;
+    log.scrollTop = log.scrollHeight;
+    suggest.innerHTML = c.busy ? '' : c.suggestions.map((s) => `<button class="chip" type="button" data-action="chat-suggest" data-text="${esc(s)}">${esc(s)}</button>`).join('');
+    if (input) input.disabled = c.busy;
+  }
+  function toggleChat(force) {
+    const c = state.chat;
+    const open = typeof force === 'boolean' ? force : !c.open;
+    c.open = open;
+    const chat = $('#chat'), wrap = $('#mascotWrap'), btn = $('#mascotBtn');
+    if (chat) chat.hidden = !open;
+    if (wrap) wrap.classList.toggle('chat-open', open);
+    if (btn) btn.setAttribute('aria-expanded', String(open));
+    if (open) {
+      if (!c.greeted) {
+        c.greeted = true;
+        c.messages.push({ role: 'bot', text: '¡Hola! Soy Gotita, la gota del grifo. Te cuento cómo van las ventas, la caja, los tanques o la cartera. ¿Qué revisamos?' });
+      }
+      renderChat();
+      setTimeout(() => { const input = $('#chatInput'); if (input && !c.busy) { try { input.focus({ preventScroll: true }); } catch { /* noop */ } } }, 80);
+    }
+  }
+  async function sendChat(rawText) {
+    const c = state.chat;
+    const text = String(rawText || '').trim();
+    if (!text || c.busy) return;
+    if (!c.open) toggleChat(true);
+    c.messages.push({ role: 'user', text });
+    if (c.messages.length > 60) c.messages.splice(0, c.messages.length - 60);
+    c.busy = true;
+    c.suggestions = [];
+    const input = $('#chatInput');
+    if (input) input.value = '';
+    renderChat();
+    const wrap = $('#mascotWrap');
+    if (wrap) wrap.classList.add('is-thinking');
+    try {
+      const res = await api('/api/assistant', { method: 'POST', body: { message: text } });
+      c.messages.push({ role: 'bot', text: res.reply || 'Listo.' });
+      c.suggestions = Array.isArray(res.suggestions) ? res.suggestions.slice(0, 4) : [];
+    } catch (err) {
+      c.messages.push({ role: 'bot', text: `Uy, no pude responder: ${err.message || 'error inesperado'}. Intenta de nuevo.` });
+      c.suggestions = ['Resumen de ventas de hoy', '¿Cómo están los tanques?', '¿Quién debe crédito?'];
+    } finally {
+      c.busy = false;
+      if (wrap) wrap.classList.remove('is-thinking');
+      renderChat();
+      const inp = $('#chatInput');
+      if (inp && c.open) { try { inp.focus({ preventScroll: true }); } catch { /* noop */ } }
+    }
+  }
+  async function clickChatSuggestion(text) {
+    const navMap = { 'ver tanques': 'tanques', 'ver clientes': 'clientes', 'ver turnos': 'turnos', 'ver productos': 'productos', 'ver reportes': 'reportes', 'ver ventas': 'ventas' };
+    const dest = navMap[String(text || '').trim().toLowerCase()];
+    if (dest) {
+      toggleChat(false);
+      go(dest);
+      return;
+    }
+    await sendChat(text);
+  }
+
+  /* ---------- global events ---------- */
+  function refocusSaleEl(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+      const n = typeof el.value === 'string' ? el.value.length : 0;
+      if (typeof el.setSelectionRange === 'function') el.setSelectionRange(n, n);
+    } catch { /* noop */ }
+  }
+  function setSaleValue(value) {
+    const input = $('#saleValue');
+    if (!input) return;
+    input.value = value;
+    updateSalePreview();
+  }
+  async function onClick(e) {
+    const bd = e.target.closest('[data-backdrop]');
+    if (bd && e.target === bd) { closeModal(); return; }
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const action = el.dataset.action;
+    switch (action) {
+      case 'toggle-chat': toggleChat(); break;
+      case 'role': setRole(el.dataset.role || ''); break;
+      case 'sale-product': {
+        const p = state.products.find((x) => x.id === Number(el.dataset.id));
+        if (!p) break;
+        state.sale.product_id = p.id;
+        state.sale.qty_fresh = true;
+        const pumps = stationPumps(p.id);
+        state.sale.pump_id = pumps.length ? pumps[0].id : 0;
+        if (state.role === 'operador') {
+          paintVentas();
+          refocusSaleEl('saleValue');
+        }
+        break;
+      }
+      case 'sale-step': {
+        const delta = Number(el.dataset.delta || 0);
+        const input = $('#saleValue');
+        const cur = input ? parseQty(input.value) : NaN;
+        const base = Number.isFinite(cur) ? cur : 0;
+        const next = Math.min(MAX_MONEY_CENTS, Math.max(100, base + delta * 100));
+        state.sale.qty_fresh = false;
+        setSaleValue(String(next / 100));
+        refocusSaleEl('saleValue');
+        break;
+      }
+      case 'keypad': {
+        const input = $('#saleValue');
+        if (!input) break;
+        const key = el.dataset.key || '';
+        let v = input.value;
+        if (key === 'clear') { v = ''; state.sale.qty_fresh = false; }
+        else if (key === 'del') { v = v.slice(0, -1); state.sale.qty_fresh = false; }
+        else if (/^[0-9]$/.test(key)) {
+          v = (state.sale.qty_fresh || v === '0' || v === '') ? key : v + key;
+          state.sale.qty_fresh = false;
+        }
+        setSaleValue(FILTERS.decimal(v));
+        refocusSaleEl('saleValue');
+        break;
+      }
+      case 'toggle-menu': {
+        const sb = $('#sidebar');
+        if (sb && sb.classList.contains('open')) closeSidebar(); else openSidebar();
+        break;
+      }
+      case 'go': go(el.dataset.route); break;
+      case 'reload': renderRoute(); break;
+      case 'close-modal': closeModal(); break;
+      case 'open-shift-modal': openShiftModal(); break;
+      case 'close-shift-modal': openCloseShiftModal(); break;
+      case 'refill-modal': openRefillModal(Number(el.dataset.id || 0)); break;
+      case 'price-modal': openPriceModal(Number(el.dataset.id || 0)); break;
+      case 'customer-modal': openCustomerModal(); break;
+      case 'pay-modal': openPayModal(Number(el.dataset.id || 0)); break;
+      case 'pay-full': {
+        const c = state.customers.find((x) => x.id === Number(el.dataset.id));
+        const input = $('#payAmount');
+        if (c && input) { input.value = (c.balance_cents / 100).toFixed(2); updatePayPreview(); }
+        break;
+      }
+      case 'pay-half': {
+        const c = state.customers.find((x) => x.id === Number(el.dataset.id));
+        const input = $('#payAmount');
+        if (c && input) { input.value = (Math.max(1, Math.floor(c.balance_cents / 2)) / 100).toFixed(2); updatePayPreview(); }
+        break;
+      }
+      case 'sale-qty': {
+        const input = $('#saleValue');
+        if (input) {
+          input.value = el.dataset.val || '';
+          state.sale.qty_fresh = true;
+          updateSalePreview();
+          refocusSaleEl('saleValue');
+        }
+        break;
+      }
+      case 'cash-exact': {
+        const input = $('#saleCash');
+        if (input) { input.value = ''; updateSalePreview(); refocusSaleEl('saleValue'); }
+        break;
+      }
+      case 'cash-val': {
+        const input = $('#saleCash');
+        if (input) { input.value = el.dataset.val || ''; updateSalePreview(); refocusSaleEl('saleValue'); }
+        break;
+      }
+      case 'chat-suggest': clickChatSuggestion(el.dataset.text || ''); break;
+      default: break;
+    }
+  }
+
+  function onChange(e) {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (t instanceof HTMLInputElement) applyFilter(t);
+    if (t instanceof HTMLInputElement && t.name === 'sale_mode') {
+      applySaleMode(t.value);
+      return;
+    }
+    if (t.id === 'stationSelect' && t instanceof HTMLSelectElement) {
+      state.station = t.value;
+      saveStation(state.station);
+      const product = state.products.find((p) => p.id === state.sale.product_id) || state.products[0];
+      if (product) {
+        const ps = stationPumps(product.id);
+        state.sale.pump_id = ps.length ? ps[0].id : 0;
+      }
+      paintVentas();
+      refocusSaleEl('saleValue');
+      return;
+    }
+    if (t.id === 'saleProduct') {
+      const product = state.products.find((p) => p.id === Number(t.value));
+      if (!product) return;
+      state.sale.product_id = product.id;
+      state.sale.quantity = defaultQtyFor(product);
+      state.sale.amount = defaultAmountFor();
+      state.sale.qty_fresh = true;
+      state.sale.pump_id = isFuel(product) ? ((pumpsFor(product.id)[0] || {}).id || 0) : 0;
+      if (!isFuel(product)) state.sale.pump_id = 0;
+      const wrap = $('#saleFormWrap');
+      if (wrap) wrap.innerHTML = saleFormHTML();
+      updateSalePreview();
+      refocusSaleEl('saleValue');
+      return;
+    }
+    if (t.id === 'salePlate' && t instanceof HTMLInputElement) t.value = t.value.toUpperCase();
+    if (t.closest('#saleForm')) { updateSalePreview(); return; }
+    if (t.closest('#refillForm')) { updateRefillPreview(); return; }
+    if (t.closest('#priceForm')) { updatePricePreview(); return; }
+    if (t.closest('#payForm')) { updatePayPreview(); return; }
+    if (t.closest('#customerForm')) { updateCustomerPreview(); return; }
+    if (t.closest('#openShiftForm')) { updateOpenShiftPreview(); return; }
+    if (t.closest('#closeShiftForm')) { updateCloseShiftPreview(); return; }
+  }
+
+  function onInput(e) {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (t.tagName === 'SELECT') return;
+    if (t instanceof HTMLInputElement) applyFilter(t);
+    if (t.id === 'chatInput') return;
+    if (t.id === 'saleValue') state.sale.qty_fresh = false;
+    if (t.closest('#saleForm')) { updateSalePreview(); return; }
+    if (t.closest('#refillForm')) { updateRefillPreview(); return; }
+    if (t.closest('#priceForm')) { updatePricePreview(); return; }
+    if (t.closest('#payForm')) { updatePayPreview(); return; }
+    if (t.closest('#customerForm')) { updateCustomerPreview(); return; }
+    if (t.closest('#openShiftForm')) { updateOpenShiftPreview(); return; }
+    if (t.closest('#closeShiftForm')) { updateCloseShiftPreview(); return; }
+  }
+
+  async function onSubmit(e) {
+    const form = e.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const kind = form.dataset.form;
+    if (!kind) return;
+    e.preventDefault();
+    if (kind === 'assistant') {
+      const input = $('#chatInput');
+      if (input) await sendChat(input.value);
+      return;
+    }
+    try {
+      if (kind === 'sale') await submitSale(form);
+      else if (kind === 'refill') await submitRefill(form);
+      else if (kind === 'price') await submitPrice(form);
+      else if (kind === 'open-shift') await submitOpenShift(form);
+      else if (kind === 'close-shift') await submitCloseShift(form);
+      else if (kind === 'customer') await submitCustomer(form);
+      else if (kind === 'pay') await submitPay(form);
+    } catch (err) {
+      toast(err.message || 'Revisa los datos ingresados', 'error');
+      if (kind === 'customer') updateCustomerPreview();
+    }
+  }
+
+  function trapTab(e) {
+    const modal = $('.modal');
+    if (!modal) return;
+    const items = $$('button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href]', modal)
+      .filter((el) => el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0]; const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
+
+  function onKeydown(e) {
+    if (e.key === 'Escape') {
+      if ($('#modal-root') && $('#modal-root').children.length) { closeModal(); return; }
+      if (state.chat.open) { toggleChat(false); const btn = $('#mascotBtn'); if (btn) btn.focus(); return; }
+      closeSidebar();
+      return;
+    }
+    if (e.key === 'Tab') trapTab(e);
+  }
+
+  function init() {
+    updateClock();
+    setInterval(updateClock, 1000);
+    applyRole();
+    window.addEventListener('hashchange', renderRoute);
+    document.addEventListener('click', onClick);
+    document.addEventListener('change', onChange);
+    document.addEventListener('input', onInput);
+    document.addEventListener('submit', onSubmit);
+    document.addEventListener('keydown', onKeydown);
+    const scrim = $('#scrim');
+    if (scrim) scrim.addEventListener('click', closeSidebar);
+    refreshShell();
+    renderRoute();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
