@@ -699,7 +699,7 @@
       </div>
 
       ${saleModeHTML(product)}
-      <div id="saleValueField">${saleValueFieldHTML(product)}</div>
+      <div id="saleValueField" data-mode="${s.mode === 'volumen' ? 'volumen' : 'monto'}">${saleValueFieldHTML(product)}</div>
 
       ${saleCommonFieldsHTML(product)}
 
@@ -710,13 +710,17 @@
   }
   function applySaleMode(mode) {
     const next = mode === 'volumen' ? 'volumen' : 'monto';
-    if (state.sale.mode === next) return;
-    state.sale.mode = next;
-    state.sale.qty_fresh = true;
-    const product = state.products.find((p) => p.id === state.sale.product_id) || state.products[0];
-    if (!product) return;
     const field = $('#saleValueField');
-    if (field) field.innerHTML = saleValueFieldHTML(product);
+    const rendered = field ? field.dataset.mode || '' : '';
+    state.sale.mode = next;
+    if (field && rendered !== next) {
+      state.sale.qty_fresh = true;
+      const product = state.products.find((p) => p.id === state.sale.product_id) || state.products[0];
+      if (product) {
+        field.dataset.mode = next;
+        field.innerHTML = saleValueFieldHTML(product);
+      }
+    }
     updateSalePreview();
     refocusSaleEl('saleValue');
   }
@@ -985,7 +989,7 @@
           <div class="panel-head"><h2>Nueva venta</h2><span class="hint">${esc(product.tag)} · ${esc(product.unit)}</span></div>
           <form data-form="sale" id="saleForm" autocomplete="off" novalidate>
             ${saleModeHTML(product)}
-            <div id="saleValueField">${saleValueFieldHTML(product)}</div>
+            <div id="saleValueField" data-mode="${s.mode === 'volumen' ? 'volumen' : 'monto'}">${saleValueFieldHTML(product)}</div>
             <div class="keypad" role="group" aria-label="Teclado numérico">
               ${keys.map((k) => `<button class="key" type="button" data-action="keypad" data-key="${k}">${k}</button>`).join('')}
               <button class="key key--soft" type="button" data-action="keypad" data-key="clear">C</button>
@@ -2052,7 +2056,7 @@
       state.sale.quantity = defaultQtyFor(product);
       state.sale.amount = defaultAmountFor();
       state.sale.qty_fresh = true;
-      state.sale.pump_id = isFuel(product) ? ((pumpsFor(product.id)[0] || {}).id || 0) : 0;
+      state.sale.pump_id = isFuel(product) ? ((salePumpsFor(product.id)[0] || {}).id || 0) : 0;
       if (!isFuel(product)) state.sale.pump_id = 0;
       const wrap = $('#saleFormWrap');
       if (wrap) wrap.innerHTML = saleFormHTML();
@@ -2074,6 +2078,7 @@
     const t = e.target;
     if (!(t instanceof Element)) return;
     if (t.tagName === 'SELECT') return;
+    if (t instanceof HTMLInputElement && t.name === 'sale_mode') { applySaleMode(t.value); return; }
     if (t instanceof HTMLInputElement) applyFilter(t);
     if (t.id === 'chatInput') return;
     if (t.id === 'saleValue') state.sale.qty_fresh = false;
