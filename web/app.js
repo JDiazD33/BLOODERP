@@ -653,6 +653,7 @@
     const monto = state.sale.mode !== 'volumen';
     return `<div class="preview" id="salePreview" aria-live="polite">
         <div class="preview-main" id="salePreviewMain">${monto ? 'S/ 0.00' : `0.00 ${esc(product.unit)}`}</div>
+        <div class="preview-total" id="salePreviewTotal"${monto ? ' hidden' : ''}><span>Total a pagar</span><strong id="salePreviewTotalVal">S/ 0.00</strong></div>
         <div class="preview-sub" id="salePreviewSub">${monto ? 'Ingresa el monto en soles.' : `Ingresa el volumen en ${esc(product.unit)}.`}</div>
       </div>`;
   }
@@ -729,6 +730,7 @@
     if (!form) return;
     const product = state.products.find((p) => p.id === state.sale.product_id) || state.products[0];
     const box = $('#salePreview'); const main = $('#salePreviewMain'); const sub = $('#salePreviewSub'); const btn = $('#saleSubmit');
+    const totalBox = $('#salePreviewTotal', form); const totalVal = $('#salePreviewTotalVal', form);
     if (!product || !box || !main || !sub || !btn) return;
     const s = state.sale;
     const modeEl = form.querySelector('input[name="sale_mode"]:checked');
@@ -860,6 +862,11 @@
       const shownQc = parseQty(rawVal);
       main.textContent = qty(Number.isFinite(shownQc) && shownQc > 0 ? shownQc : 0, product.unit);
     }
+    if (totalBox && totalVal) {
+      const showTotal = !monto && total > 0;
+      totalBox.hidden = !showTotal;
+      if (showTotal) totalVal.textContent = money(total);
+    }
     if (bad.length) {
       sub.textContent = bad[0];
     } else if (total <= 0) {
@@ -869,7 +876,7 @@
     } else if (monto) {
       sub.textContent = `Precio fijo en soles · equivalen a ${qty(qtyCenti, product.unit)} de ${product.name} (${money(product.price_cents)} / ${product.unit})${extra}`;
     } else {
-      sub.textContent = `Total ${money(total)} · ${qty(qtyCenti, product.unit)} × ${money(product.price_cents)} / ${product.unit} · ${product.name}${extra}`;
+      sub.textContent = `${qty(qtyCenti, product.unit)} × ${money(product.price_cents)} / ${product.unit} · ${product.name}${extra}`;
     }
     btn.disabled = bad.length > 0;
   }
