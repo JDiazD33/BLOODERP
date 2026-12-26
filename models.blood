@@ -1,0 +1,264 @@
+namespace grifo
+
+/// Error that maps cleanly to an HTTP JSON response.
+@derive(Show)
+pub enum AppErr {
+    BadRequest { message: str },
+    NotFound { message: str },
+    Conflict { message: str },
+    Db { detail: str },
+}
+
+pub fn map_db_error(e: sql.Error) -> AppErr {
+    match e {
+        .NotFound => AppErr.NotFound { message: "Registro no encontrado" },
+        .UniqueViolation => AppErr.Conflict { message: "Ya existe un registro con ese dato" },
+        .ForeignKeyViolation => AppErr.Conflict { message: "El registro está en uso" },
+        .Constraint => AppErr.Conflict { message: "La operación rompe una regla de integridad" },
+        _ => AppErr.Db { detail: std.text.show(e) },
+    }
+}
+
+/// A fuel product with its tank level, capacity and minimum stock.
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct ProductView {
+    pub id: i64,
+    pub name: str,
+    pub tag: str,
+    pub category: str,
+    pub unit: str,
+    pub price_cents: i64,
+    pub stock_centi: i64,
+    pub capacity_centi: i64,
+    pub min_stock_centi: i64,
+    pub tank_code: str,
+    pub color: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct PumpView {
+    pub id: i64,
+    pub name: str,
+    pub station: str,
+    pub product_id: i64,
+    pub product_name: str,
+    pub product_tag: str,
+    pub unit: str,
+    pub price_cents: i64,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct SaleView {
+    pub id: i64,
+    pub shift_id: i64,
+    pub product_id: i64,
+    pub product_name: str,
+    pub product_tag: str,
+    pub unit: str,
+    pub quantity_centi: i64,
+    pub unit_price_cents: i64,
+    pub total_cents: i64,
+    pub payment_method: str,
+    pub pump_name: str,
+    pub customer_name: str,
+    pub plate: str,
+    pub sale_mode: str,
+    pub cash_received_cents: i64,
+    pub change_cents: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct ShiftView {
+    pub id: i64,
+    pub operator: str,
+    pub opened_at: str,
+    pub closed_at: str,
+    pub opening_cash_cents: i64,
+    pub closing_cash_cents: i64,
+    pub expected_cash_cents: i64,
+    pub difference_cents: i64,
+    pub total_sales_cents: i64,
+    pub sales_count: i64,
+    pub status: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct CustomerView {
+    pub id: i64,
+    pub name: str,
+    pub document: str,
+    pub plate: str,
+    pub credit_limit_cents: i64,
+    pub balance_cents: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct PaymentSales {
+    pub method: str,
+    pub count: i64,
+    pub total_cents: i64,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct ProductSales {
+    pub product_id: i64,
+    pub name: str,
+    pub tag: str,
+    pub unit: str,
+    pub quantity_centi: i64,
+    pub total_cents: i64,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct DaySales {
+    pub day: str,
+    pub total_cents: i64,
+    pub quantity_centi: i64,
+    pub count: i64,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct RefillView {
+    pub id: i64,
+    pub product_id: i64,
+    pub product_name: str,
+    pub unit: str,
+    pub quantity_centi: i64,
+    pub unit_cost_cents: i64,
+    pub total_cents: i64,
+    pub supplier: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq, Copy)
+pub struct IdRow {
+    pub id: i64,
+}
+
+@derive(std.Json)
+pub struct ReportView {
+    pub by_product: Vec<ProductSales>,
+    pub by_payment: Vec<PaymentSales>,
+    pub by_day: Vec<DaySales>,
+    pub refills: Vec<RefillView>,
+    pub refills_total_cents: i64,
+    pub total_sales_cents: i64,
+    pub total_volume_centi: i64,
+    pub total_count: i64,
+}
+
+@derive(std.Json)
+pub struct Dashboard {
+    pub today_sales_cents: i64,
+    pub today_volume_centi: i64,
+    pub today_tx: i64,
+    pub shift_open: bool,
+    pub shift_id: i64,
+    pub shift_operator: str,
+    pub shift_opened_at: str,
+    pub shift_opening_cash_cents: i64,
+    pub shift_cash_sales_cents: i64,
+    pub shift_cash_received_cents: i64,
+    pub shift_change_cents: i64,
+    pub shift_expected_cash_cents: i64,
+    pub shift_total_sales_cents: i64,
+    pub shift_sales_count: i64,
+    pub products_count: i64,
+    pub customers_count: i64,
+    pub credit_outstanding_cents: i64,
+    pub tanks: Vec<ProductView>,
+    pub alerts: Vec<ProductView>,
+    pub recent_sales: Vec<SaleView>,
+    pub payment_mix: Vec<PaymentSales>,
+    pub week: Vec<DaySales>,
+}
+
+@derive(std.Json)
+pub struct NewSale {
+    pub product_id: i64,
+    pub quantity_centi: i64,
+    pub payment_method: str,
+    pub pump_id: i64,
+    pub customer_id: i64,
+    pub plate: str,
+    pub sale_mode: str = "volumen",
+    pub amount_cents: i64 = 0i64,
+    pub cash_received_cents: i64 = 0i64,
+}
+
+@derive(std.Json, Copy)
+pub struct PriceUpdate {
+    pub product_id: i64,
+    pub price_cents: i64,
+}
+
+@derive(std.Json)
+pub struct RefillRequest {
+    pub product_id: i64,
+    pub quantity_centi: i64,
+    pub unit_cost_cents: i64,
+    pub supplier: str,
+}
+
+@derive(std.Json)
+pub struct OpenShiftRequest {
+    pub operator: str,
+    pub opening_cash_cents: i64,
+}
+
+@derive(std.Json, Copy)
+pub struct CloseShiftRequest {
+    pub closing_cash_cents: i64,
+}
+
+@derive(std.Json)
+pub struct NewCustomer {
+    pub name: str,
+    pub document: str,
+    pub plate: str,
+    pub credit_limit_cents: i64,
+}
+
+@derive(std.Json, Copy)
+pub struct PayCustomer {
+    pub customer_id: i64,
+    pub amount_cents: i64,
+}
+
+@derive(std.Json)
+pub struct AssistantAsk {
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct AssistantReply {
+    pub reply: str,
+    pub suggestions: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub error: bool,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn is_valid_payment(method: str) -> bool {
+    match method {
+        "efectivo" | "tarjeta" | "yape" | "plin" | "credito" => true,
+        _ => false,
+    }
+}
+
+pub fn payment_label(method: str) -> str {
+    match method {
+        "efectivo" => "Efectivo",
+        "tarjeta" => "Tarjeta",
+        "yape" => "Yape",
+        "plin" => "Plin",
+        "credito" => "Crédito",
+        _ => "Otro",
+    }
+}

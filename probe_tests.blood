@@ -1,0 +1,37 @@
+namespace grifo
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct Probe {
+    pub id: i64,
+    pub name: str,
+    pub cents: i64,
+}
+
+@derive(std.Json)
+pub struct ProbeReq {
+    pub name: str,
+    pub cents: i64,
+}
+
+test "json sale defaults" {
+    let req = std.json.decode<NewSale>(r#"{"product_id":1,"quantity_centi":100,"payment_method":"efectivo","pump_id":1,"customer_id":0,"plate":""}"#)?
+    assert req.sale_mode == "volumen"
+    assert req.amount_cents == 0i64
+    assert req.cash_received_cents == 0i64
+}
+
+test "sql probe" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT NOT NULL, cents INTEGER NOT NULL)")?
+        let req = std.json.decode<ProbeReq>(r#"{"name":"hola","cents":123}"#)?
+        let row = sql"INSERT INTO p(name, cents) VALUES(${req.name}, ${req.cents}) RETURNING id, name, cents".returning_one<Probe>()?
+        assert row.id == 1
+        assert row.name == "hola"
+        let rows = sql"SELECT id, name, cents FROM p WHERE id = ${row.id}".query_as<Probe>()?
+        assert rows.len() == 1
+        let text = std.json.encode(row)
+        assert text.contains("\"name\":\"hola\"")
+        let back = std.json.decode<Probe>(text)?
+        assert back == row
+    }
+}

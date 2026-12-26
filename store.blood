@@ -1,0 +1,861 @@
+namespace grifo
+
+priv const PRODUCT_COLS: str = "id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color"
+
+@derive(sql.Row, Copy)
+priv struct TodayAgg {
+    pub total_cents: i64,
+    pub fuel_volume_centi: i64,
+    pub count: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct ShiftTotals {
+    pub total_cents: i64,
+    pub sales_count: i64,
+    pub cash_cents: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct RefillSum {
+    pub total_cents: i64,
+}
+
+@derive(sql.Row)
+priv struct SaleModeProbe {
+    pub sale_mode: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct SaleCashProbe {
+    pub cash_received_cents: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct SaleChangeProbe {
+    pub change_cents: i64,
+}
+
+@derive(sql.Row)
+priv struct PumpStationProbe {
+    pub station: str,
+}
+
+pub fn init_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+CREATE TABLE IF NOT EXISTS products(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    category TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    price_cents INTEGER NOT NULL,
+    stock_centi INTEGER NOT NULL,
+    capacity_centi INTEGER NOT NULL,
+    min_stock_centi INTEGER NOT NULL,
+    tank_code TEXT NOT NULL,
+    color TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pumps(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    product_id INTEGER NOT NULL,
+    active INTEGER NOT NULL,
+    station TEXT NOT NULL DEFAULT 'Estación 1'
+);
+CREATE TABLE IF NOT EXISTS customers(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    document TEXT NOT NULL,
+    plate TEXT NOT NULL,
+    credit_limit_cents INTEGER NOT NULL,
+    balance_cents INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shifts(
+    id INTEGER PRIMARY KEY,
+    operator TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT NOT NULL DEFAULT '',
+    opening_cash_cents INTEGER NOT NULL,
+    closing_cash_cents INTEGER NOT NULL DEFAULT 0,
+    expected_cash_cents INTEGER NOT NULL DEFAULT 0,
+    difference_cents INTEGER NOT NULL DEFAULT 0,
+    total_sales_cents INTEGER NOT NULL DEFAULT 0,
+    sales_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sales(
+    id INTEGER PRIMARY KEY,
+    shift_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    pump_id INTEGER NOT NULL DEFAULT 0,
+    customer_id INTEGER NOT NULL DEFAULT 0,
+    quantity_centi INTEGER NOT NULL,
+    unit_price_cents INTEGER NOT NULL,
+    total_cents INTEGER NOT NULL,
+    payment_method TEXT NOT NULL,
+    plate TEXT NOT NULL,
+    sale_mode TEXT NOT NULL DEFAULT 'volumen',
+    cash_received_cents INTEGER NOT NULL DEFAULT 0,
+    change_cents INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS refills(
+    id INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL,
+    quantity_centi INTEGER NOT NULL,
+    unit_cost_cents INTEGER NOT NULL,
+    total_cents INTEGER NOT NULL,
+    supplier TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at);
+CREATE INDEX IF NOT EXISTS idx_sales_shift ON sales(shift_id);
+CREATE INDEX IF NOT EXISTS idx_sales_product ON sales(product_id);
+")?
+    ensure_sales_columns()?
+    ensure_pumps_columns()?
+    ensure_pumps()?
+}
+
+fn ensure_pumps_columns() -> () needs { sql.Db } fails { sql.Error } {
+    let has_station = try {
+        let _ = sql"SELECT station FROM pumps LIMIT 0".query_as<PumpStationProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_station {
+        sql.exec_script("ALTER TABLE pumps ADD COLUMN station TEXT NOT NULL DEFAULT 'Estación 1'")?
+    }
+}
+
+fn ensure_pumps() -> () needs { sql.Db } fails { sql.Error } {
+    let product_count = sql"SELECT count(*) FROM products".scalar<i64>()?
+    if product_count <= 0i64 { return }
+    insert_default_pumps()?
+}
+
+fn insert_default_pumps() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(1, 'Surtidor 1 · Manguera A', 1, 1, 'Estación 1')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(2, 'Surtidor 1 · Manguera B', 2, 1, 'Estación 1')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(3, 'Surtidor 2 · Manguera A', 3, 1, 'Estación 1')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(4, 'Surtidor 2 · Manguera B', 4, 1, 'Estación 1')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(5, 'Surtidor 3 · GNV', 5, 1, 'Estación 1')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(6, 'Surtidor 4 · Manguera A', 1, 1, 'Estación 2')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(7, 'Surtidor 4 · Manguera B', 2, 1, 'Estación 2')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(8, 'Surtidor 5 · Manguera A', 3, 1, 'Estación 2')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(9, 'Surtidor 5 · Manguera B', 4, 1, 'Estación 2')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(10, 'Surtidor 6 · GNV', 5, 1, 'Estación 2')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(11, 'Surtidor 7 · Manguera A', 1, 1, 'Estación 3')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(12, 'Surtidor 7 · Manguera B', 2, 1, 'Estación 3')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(13, 'Surtidor 8 · Manguera A', 3, 1, 'Estación 3')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(14, 'Surtidor 8 · Manguera B', 4, 1, 'Estación 3')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pumps(id, name, product_id, active, station) VALUES(15, 'Surtidor 9 · GNV', 5, 1, 'Estación 3')".exec()?
+}
+
+fn ensure_sales_columns() -> () needs { sql.Db } fails { sql.Error } {
+    let has_mode = try {
+        let _ = sql"SELECT sale_mode FROM sales LIMIT 0".query_as<SaleModeProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_mode {
+        sql.exec_script("ALTER TABLE sales ADD COLUMN sale_mode TEXT NOT NULL DEFAULT 'volumen'")?
+    }
+    let has_cash = try {
+        let _ = sql"SELECT cash_received_cents FROM sales LIMIT 0".query_as<SaleCashProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_cash {
+        sql.exec_script("ALTER TABLE sales ADD COLUMN cash_received_cents INTEGER NOT NULL DEFAULT 0")?
+    }
+    let has_change = try {
+        let _ = sql"SELECT change_cents FROM sales LIMIT 0".query_as<SaleChangeProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_change {
+        sql.exec_script("ALTER TABLE sales ADD COLUMN change_cents INTEGER NOT NULL DEFAULT 0")?
+    }
+}
+
+fn seed_product(name: str, tag: str, category: str, unit: str, price_cents: i64, stock_centi: i64, capacity_centi: i64, min_stock_centi: i64, tank_code: str, color: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO products(name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color) VALUES($name, $tag, $category, $unit, $price_cents, $stock_centi, $capacity_centi, $min_stock_centi, $tank_code, $color)".exec()?
+}
+
+fn seed_sale(shift_id: i64, product_id: i64, pump_id: i64, customer_id: i64, quantity_centi: i64, unit_price_cents: i64, payment_method: str, plate: str, day_mod: str, minute_mod: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let total_cents: i64 = unit_price_cents * quantity_centi / 100i64
+    let row = sql"INSERT INTO sales(shift_id, product_id, pump_id, customer_id, quantity_centi, unit_price_cents, total_cents, payment_method, plate, created_at) VALUES($shift_id, $product_id, $pump_id, $customer_id, $quantity_centi, $unit_price_cents, $total_cents, $payment_method, $plate, datetime('now', $day_mod, $minute_mod)) RETURNING id".returning_one<IdRow>()?
+    row.id
+}
+
+fn seed_totals_for_shift(shift_id: i64, diff_cents: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE shifts SET total_sales_cents = COALESCE((SELECT SUM(total_cents) FROM sales WHERE shift_id = $shift_id), 0), sales_count = (SELECT COUNT(*) FROM sales WHERE shift_id = $shift_id), expected_cash_cents = opening_cash_cents + COALESCE((SELECT SUM(total_cents) FROM sales WHERE shift_id = $shift_id AND payment_method = 'efectivo'), 0) WHERE id = $shift_id".exec()?
+    let _ = sql"UPDATE shifts SET closing_cash_cents = expected_cash_cents + $diff_cents, difference_cents = $diff_cents WHERE id = $shift_id".exec()?
+}
+
+pub fn seed_demo() -> () needs { sql.Db } fails { sql.Error } {
+    seed_product("Gasohol 90", "G90", "combustible", "gal", 2230, 642000, 1000000, 150000, "T-01", "red")?
+    seed_product("Gasohol 95", "G95", "combustible", "gal", 2390, 412000, 800000, 120000, "T-02", "pink")?
+    seed_product("Diésel B5 S-50", "DB5", "combustible", "gal", 2610, 875000, 1200000, 180000, "T-03", "yellow")?
+    seed_product("GLP", "GLP", "combustible", "gal", 790, 125000, 300000, 60000, "T-04", "lav")?
+    seed_product("GNV", "GNV", "combustible", "m³", 290, 350000, 500000, 80000, "GNV-01", "cream")?
+
+    insert_default_pumps()?
+
+    let _ = sql"INSERT INTO customers(name, document, plate, credit_limit_cents, balance_cents, created_at) VALUES('Transportes Moche SAC', '20123456789', 'T3B-912', 150000, 0, datetime('now', '-40 days'))".exec()?
+    let _ = sql"INSERT INTO customers(name, document, plate, credit_limit_cents, balance_cents, created_at) VALUES('María Quispe Ríos', '45128733', 'A4D-220', 30000, 0, datetime('now', '-18 days'))".exec()?
+    let _ = sql"INSERT INTO customers(name, document, plate, credit_limit_cents, balance_cents, created_at) VALUES('Flota La Esperanza EIRL', '20487654321', 'F1E-771', 400000, 0, datetime('now', '-9 days'))".exec()?
+    let _ = sql"INSERT INTO customers(name, document, plate, credit_limit_cents, balance_cents, created_at) VALUES('Carlos Mendoza', '40112233', 'M7C-305', 20000, 0, datetime('now', '-3 days'))".exec()?
+
+    let products = list_products_unchecked()?
+    let days: Vec<i64> = [7, 6, 5, 4, 3, 2, 1]
+    for d in days {
+        let day_mod = "-$d days"
+        let operator = if d % 2i64 == 0i64 { "Ana Torres" } else { "Luis Paredes" }
+        let opening: i64 = 20000i64 + d * 500i64
+        let shift = sql"INSERT INTO shifts(operator, opened_at, closed_at, opening_cash_cents, status) VALUES($operator, datetime('now', $day_mod, '-11 hours'), datetime('now', $day_mod, '-1 hours'), $opening, 'closed') RETURNING id".returning_one<IdRow>()?
+        let sales_count: i64 = 6i64
+        for i in 0..sales_count {
+            let idx: u64 = (i + d).to_u64() % products.len()
+            let p = products[idx]
+            let qty: i64 = 700i64 + (d * 137i64 + i * 263i64) % 2300i64
+            let payment = match i {
+                0i64 => "efectivo",
+                1i64 => "efectivo",
+                2i64 => "tarjeta",
+                3i64 => "yape",
+                4i64 => "efectivo",
+                _ => "plin",
+            }
+            let pump_id: i64 = ((idx % 5u64) + 1u64).to_i64()
+            let hours_back: i64 = 10i64 - i
+            let hour_mod = "-$hours_back hours"
+            let _ = seed_sale(shift.id, p.id, pump_id, 0i64, qty, p.price_cents, payment, "", day_mod, hour_mod)?
+        }
+        let diff: i64 = if d % 3i64 == 0i64 { -50i64 } else { 0i64 }
+        seed_totals_for_shift(shift.id, diff)?
+    }
+
+    let today_op = "Ana Torres"
+    let open_shift = sql"INSERT INTO shifts(operator, opened_at, opening_cash_cents, status) VALUES($today_op, datetime('now', '-2 hours'), 25000, 'open') RETURNING id".returning_one<IdRow>()?
+
+    let g90 = find_product_or_fail(1i64)?
+    let g95 = find_product_or_fail(2i64)?
+    let db5 = find_product_or_fail(3i64)?
+    let glp = find_product_or_fail(4i64)?
+    let gnv = find_product_or_fail(5i64)?
+
+    let _ = seed_sale(open_shift.id, g90.id, 1i64, 0i64, 1200i64, g90.price_cents, "efectivo", "A4D-220", "0 minutes", "-95 minutes")?
+    let _ = seed_sale(open_shift.id, g95.id, 2i64, 1i64, 2000i64, g95.price_cents, "credito", "T3B-912", "0 minutes", "-70 minutes")?
+    let _ = seed_sale(open_shift.id, db5.id, 3i64, 0i64, 1800i64, db5.price_cents, "tarjeta", "F1E-771", "0 minutes", "-45 minutes")?
+    let _ = seed_sale(open_shift.id, gnv.id, 5i64, 0i64, 800i64, gnv.price_cents, "yape", "", "0 minutes", "-30 minutes")?
+    let _ = seed_sale(open_shift.id, glp.id, 4i64, 0i64, 500i64, glp.price_cents, "efectivo", "", "0 minutes", "-15 minutes")?
+    let _ = seed_sale(open_shift.id, g90.id, 1i64, 0i64, 950i64, g90.price_cents, "plin", "", "0 minutes", "-5 minutes")?
+    let credit_total: i64 = g95.price_cents * 2000i64 / 100i64
+    let _ = sql"UPDATE customers SET balance_cents = $credit_total WHERE id = 1".exec()?
+}
+
+priv fn list_products_unchecked() -> Vec<ProductView> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE category = 'combustible' ORDER BY id".query_as<ProductView>()?
+}
+
+priv fn find_product_or_fail(id: i64) -> ProductView needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE id = $id".query_one<ProductView>()?
+}
+
+pub fn seed_if_empty() -> bool needs { sql.Db } fails { sql.Error } {
+    let count = sql"SELECT count(*) FROM products".scalar<i64>()?
+    if count > 0i64 { return false }
+    seed_demo()?
+    true
+}
+
+pub fn list_products() -> Vec<ProductView> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE category = 'combustible' ORDER BY id".query_as<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+pub fn list_pumps() -> Vec<PumpView> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT pu.id AS id, pu.name AS name, pu.station AS station, pu.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, p.price_cents AS price_cents FROM pumps pu JOIN products p ON p.id = pu.product_id WHERE pu.active = 1 ORDER BY pu.id".query_as<PumpView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+pub fn update_product_price(req: PriceUpdate) -> ProductView needs { sql.Db } fails { AppErr } {
+    if req.price_cents <= 0i64 { fail AppErr.BadRequest { message: "El precio debe ser mayor que cero" } }
+    if req.price_cents > 10000000i64 { fail AppErr.BadRequest { message: "El precio es demasiado alto" } }
+    let row = try {
+        sql"UPDATE products SET price_cents = ${req.price_cents} WHERE id = ${req.product_id} AND category = 'combustible' RETURNING id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color".returning_one<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+pub fn list_sales(limit: i64) -> Vec<SaleView> needs { sql.Db } fails { AppErr } {
+    let lim: i64 = if limit <= 0i64 { 40i64 } else { if limit > 200i64 { 200i64 } else { limit } }
+    let rows = try {
+        sql"SELECT s.id AS id, s.shift_id AS shift_id, s.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, s.quantity_centi AS quantity_centi, s.unit_price_cents AS unit_price_cents, s.total_cents AS total_cents, s.payment_method AS payment_method, COALESCE(pu.name, 'Mostrador') AS pump_name, COALESCE(c.name, '') AS customer_name, s.plate AS plate, s.sale_mode AS sale_mode, s.cash_received_cents AS cash_received_cents, s.change_cents AS change_cents, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) AS created_at FROM sales s JOIN products p ON p.id = s.product_id LEFT JOIN pumps pu ON pu.id = s.pump_id LEFT JOIN customers c ON c.id = s.customer_id WHERE p.category = 'combustible' ORDER BY s.id DESC LIMIT $lim".query_as<SaleView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+pub fn get_sale(id: i64) -> SaleView needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT s.id AS id, s.shift_id AS shift_id, s.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, s.quantity_centi AS quantity_centi, s.unit_price_cents AS unit_price_cents, s.total_cents AS total_cents, s.payment_method AS payment_method, COALESCE(pu.name, 'Mostrador') AS pump_name, COALESCE(c.name, '') AS customer_name, s.plate AS plate, s.sale_mode AS sale_mode, s.cash_received_cents AS cash_received_cents, s.change_cents AS change_cents, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) AS created_at FROM sales s JOIN products p ON p.id = s.product_id LEFT JOIN pumps pu ON pu.id = s.pump_id LEFT JOIN customers c ON c.id = s.customer_id WHERE s.id = $id AND p.category = 'combustible'".query_one<SaleView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+fn fmt_soles(cents: i64) -> str {
+    let neg = cents < 0i64
+    let abs: i64 = if neg { -cents } else { cents }
+    let whole: i64 = abs / 100i64
+    let frac: i64 = abs % 100i64
+    let f: str = if frac < 10i64 { "0$frac" } else { "$frac" }
+    let sign: str = if neg { "-" } else { "" }
+    "S/ $sign$whole.$f"
+}
+
+fn fmt_qty(centi: i64, unit: str) -> str {
+    let whole: i64 = centi / 100i64
+    let frac: i64 = centi % 100i64
+    let f: str = if frac < 10i64 { "0$frac" } else { "$frac" }
+    "$whole.$f $unit"
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(std.text.byte(s, i)) { return false }
+    }
+    true
+}
+
+fn is_document_valid(s: str) -> bool {
+    if !is_ascii_digits(s) { return false }
+    (s.len() == 8u64) || (s.len() == 11u64)
+}
+
+fn is_plate_format(s: str) -> bool {
+    if s.len() != 7u64 { return false }
+    for i in 0..7u64 {
+        let b: u8 = std.text.byte(s, i)
+        if i == 3u64 {
+            if b != 45u8 { return false }
+        } else if !std.text.is_ascii_alnum(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn has_text_letter(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if b >= 65u8 && b <= 90u8 { return true }
+        if b >= 97u8 && b <= 122u8 { return true }
+        if b >= 128u8 { return true }
+    }
+    false
+}
+
+pub fn create_sale(req: NewSale) -> SaleView needs { sql.Db } fails { AppErr } {
+    let mode: str = req.sale_mode.trim().clone()
+    if mode != "volumen" && mode != "monto" {
+        fail AppErr.BadRequest { message: "Modalidad de venta no válida" }
+    }
+    if mode == "monto" {
+        if req.amount_cents <= 0i64 { fail AppErr.BadRequest { message: "El monto debe ser mayor que cero" } }
+        if req.amount_cents > 10000000i64 { fail AppErr.BadRequest { message: "El monto es demasiado grande" } }
+    } else {
+        if req.quantity_centi <= 0i64 { fail AppErr.BadRequest { message: "La cantidad debe ser mayor que cero" } }
+        if req.quantity_centi > 10000000i64 { fail AppErr.BadRequest { message: "La cantidad es demasiado grande" } }
+    }
+    if !is_valid_payment(req.payment_method) { fail AppErr.BadRequest { message: "Medio de pago no válido" } }
+    if req.payment_method == "credito" && req.customer_id <= 0i64 { fail AppErr.BadRequest { message: "Elige un cliente para venta a crédito" } }
+    if req.pump_id < 0i64 || req.customer_id < 0i64 { fail AppErr.BadRequest { message: "Referencia no válida" } }
+    let raw_plate: str = std.text.ascii_upper_str(req.plate.trim()).clone()
+    if raw_plate.len() > 0u64 && !is_plate_format(raw_plate) {
+        fail AppErr.BadRequest { message: "Placa no válida (usa formato ABC-123)" }
+    }
+
+    let product = try {
+        sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE id = ${req.product_id}".query_one<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    if product.category != "combustible" {
+        fail AppErr.BadRequest { message: "Solo se venden combustibles" }
+    }
+    let quantity_centi: i64 = if mode == "monto" {
+        (req.amount_cents * 100i64 + product.price_cents / 2i64) / product.price_cents
+    } else {
+        req.quantity_centi
+    }
+    if quantity_centi <= 0i64 {
+        fail AppErr.BadRequest { message: "La cantidad debe ser mayor que cero" }
+    }
+    if quantity_centi > 10000000i64 {
+        fail AppErr.BadRequest { message: "La cantidad es demasiado grande" }
+    }
+    if quantity_centi > product.stock_centi {
+        fail AppErr.Conflict { message: "Stock insuficiente de ${product.name}: quedan ${fmt_qty(product.stock_centi, product.unit)}" }
+    }
+    let total_cents: i64 = if mode == "monto" {
+        req.amount_cents
+    } else {
+        product.price_cents * quantity_centi / 100i64
+    }
+    if req.payment_method != "efectivo" && req.cash_received_cents != 0i64 {
+        fail AppErr.BadRequest { message: "Solo se registra efectivo recibido en pagos en efectivo" }
+    }
+    if req.cash_received_cents > 100000000i64 {
+        fail AppErr.BadRequest { message: "El efectivo recibido es demasiado alto" }
+    }
+    if req.payment_method == "efectivo" && req.cash_received_cents != 0i64 && req.cash_received_cents < total_cents {
+        fail AppErr.BadRequest { message: "El efectivo recibido no alcanza el total" }
+    }
+    let cash_received_cents: i64 = if req.payment_method == "efectivo" {
+        if req.cash_received_cents == 0i64 { total_cents } else { req.cash_received_cents }
+    } else {
+        0i64
+    }
+    let change_cents: i64 = if req.payment_method == "efectivo" {
+        cash_received_cents - total_cents
+    } else {
+        0i64
+    }
+    if req.pump_id > 0i64 {
+        let pump = try {
+            sql"SELECT pu.id AS id, pu.name AS name, pu.station AS station, pu.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, p.price_cents AS price_cents FROM pumps pu JOIN products p ON p.id = pu.product_id WHERE pu.id = ${req.pump_id} AND pu.active = 1".query_opt<PumpView>()?
+        } catch {
+            e => fail map_db_error(e)
+        }
+        match pump {
+            .Some(pu) => if pu.product_id != req.product_id {
+                fail AppErr.BadRequest { message: "Ese surtidor no despacha ${product.name}" }
+            },
+            .None => fail AppErr.BadRequest { message: "Surtidor no válido" },
+        }
+    }
+    if req.customer_id > 0i64 {
+        let cust = try {
+            sql"SELECT id, name, document, plate, credit_limit_cents, balance_cents, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM customers WHERE id = ${req.customer_id}".query_opt<CustomerView>()?
+        } catch {
+            e => fail map_db_error(e)
+        }
+        match cust {
+            .Some(c) => {
+                if req.payment_method == "credito" {
+                    if c.credit_limit_cents <= 0i64 {
+                        fail AppErr.Conflict { message: "${c.name} no tiene línea de crédito" }
+                    }
+                    if c.balance_cents + total_cents > c.credit_limit_cents {
+                        fail AppErr.Conflict { message: "Límite de crédito excedido para ${c.name}" }
+                    }
+                }
+            },
+            .None => fail AppErr.NotFound { message: "Cliente no encontrado" },
+        }
+    }
+
+    let shift = get_open_shift()?
+    let shift_id: i64 = match shift {
+        .Some(s) => s.id,
+        .None => fail AppErr.Conflict { message: "No hay un turno abierto. Abre la caja primero." },
+    }
+
+    let plate_text: str = raw_plate.clone()
+    let payment_text: str = req.payment_method.clone()
+    let mode_text: str = mode.clone()
+    let product_id: i64 = req.product_id
+    let unit_price_cents: i64 = product.price_cents
+    let pump_id: i64 = req.pump_id
+    let customer_id: i64 = req.customer_id
+    let cash_received: i64 = cash_received_cents
+    let change: i64 = change_cents
+    let is_credit: bool = req.payment_method == "credito"
+
+    let sale_id = try {
+        sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let changed = tx.exec(sql"UPDATE products SET stock_centi = stock_centi - $quantity_centi WHERE id = $product_id AND stock_centi >= $quantity_centi")?
+            if changed != 1i64 { fail sql.Error.Constraint }
+            if is_credit {
+                let _ = tx.exec(sql"UPDATE customers SET balance_cents = balance_cents + $total_cents WHERE id = $customer_id")?
+            }
+            let row = tx.returning_one<IdRow>(sql"INSERT INTO sales(shift_id, product_id, pump_id, customer_id, quantity_centi, unit_price_cents, total_cents, payment_method, plate, sale_mode, cash_received_cents, change_cents, created_at) VALUES($shift_id, $product_id, $pump_id, $customer_id, $quantity_centi, $unit_price_cents, $total_cents, $payment_text, $plate_text, $mode_text, $cash_received, $change, datetime('now')) RETURNING id")?
+            row.id
+        })?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    get_sale(sale_id)?
+}
+
+pub fn refill_tank(req: RefillRequest) -> ProductView needs { sql.Db } fails { AppErr } {
+    if req.quantity_centi <= 0i64 { fail AppErr.BadRequest { message: "La cantidad debe ser mayor que cero" } }
+    if req.quantity_centi > 10000000i64 { fail AppErr.BadRequest { message: "La cantidad es demasiado grande" } }
+    if req.unit_cost_cents < 0i64 { fail AppErr.BadRequest { message: "El costo no puede ser negativo" } }
+    if req.unit_cost_cents > 10000000i64 { fail AppErr.BadRequest { message: "El costo es demasiado alto" } }
+    let supplier: str = req.supplier.trim().clone()
+    if supplier.len() == 0u64 { fail AppErr.BadRequest { message: "Indica el proveedor o guía de descarga" } }
+    if supplier.len() < 3u64 { fail AppErr.BadRequest { message: "Escribe un proveedor o guía válido" } }
+    if supplier.len() > 80u64 { fail AppErr.BadRequest { message: "El proveedor o guía es demasiado largo (máx. 80)" } }
+    if !has_text_letter(supplier) { fail AppErr.BadRequest { message: "Escribe un proveedor o guía válido" } }
+    let product = try {
+        sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE id = ${req.product_id}".query_one<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    if product.category != "combustible" { fail AppErr.BadRequest { message: "Solo los combustibles tienen tanque asociado" } }
+    if product.tank_code.len() == 0u64 { fail AppErr.BadRequest { message: "${product.name} no tiene tanque asociado" } }
+    if product.stock_centi + req.quantity_centi > product.capacity_centi {
+        fail AppErr.Conflict { message: "La descarga excede la capacidad de ${product.name} (${fmt_qty(product.capacity_centi, product.unit)})" }
+    }
+    let total_cents: i64 = req.unit_cost_cents * req.quantity_centi / 100i64
+    let product_id: i64 = req.product_id
+    let qty: i64 = req.quantity_centi
+    let unit_cost: i64 = req.unit_cost_cents
+    let supplier_text: str = supplier.clone()
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"UPDATE products SET stock_centi = stock_centi + $qty WHERE id = $product_id")?
+            let _ = tx.exec(sql"INSERT INTO refills(product_id, quantity_centi, unit_cost_cents, total_cents, supplier, created_at) VALUES($product_id, $qty, $unit_cost, $total_cents, $supplier_text, datetime('now'))")?
+            total_cents
+        })?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    find_product(product_id)?
+}
+
+fn find_product(id: i64) -> ProductView needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE id = $id".query_one<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+pub fn list_refills(limit: i64) -> Vec<RefillView> needs { sql.Db } fails { AppErr } {
+    let lim: i64 = if limit <= 0i64 { 20i64 } else { if limit > 100i64 { 100i64 } else { limit } }
+    let rows = try {
+        sql"SELECT r.id AS id, r.product_id AS product_id, p.name AS product_name, p.unit AS unit, r.quantity_centi AS quantity_centi, r.unit_cost_cents AS unit_cost_cents, r.total_cents AS total_cents, r.supplier AS supplier, strftime('%Y-%m-%dT%H:%M:%SZ', r.created_at) AS created_at FROM refills r JOIN products p ON p.id = r.product_id WHERE p.category = 'combustible' ORDER BY r.id DESC LIMIT $lim".query_as<RefillView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+fn shift_select() -> str {
+    "SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts"
+}
+
+pub fn get_open_shift() -> Option<ShiftView> needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts WHERE status = 'open' ORDER BY id DESC LIMIT 1".query_opt<ShiftView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+pub fn list_shifts(limit: i64) -> Vec<ShiftView> needs { sql.Db } fails { AppErr } {
+    let lim: i64 = if limit <= 0i64 { 20i64 } else { if limit > 100i64 { 100i64 } else { limit } }
+    let rows = try {
+        sql"SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts ORDER BY id DESC LIMIT $lim".query_as<ShiftView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+pub fn open_shift(req: OpenShiftRequest) -> ShiftView needs { sql.Db } fails { AppErr } {
+    let operator: str = req.operator.trim().clone()
+    if operator.len() == 0u64 { fail AppErr.BadRequest { message: "Escribe el nombre del operador" } }
+    if operator.len() < 3u64 || !has_text_letter(operator) { fail AppErr.BadRequest { message: "Nombre de operador no válido (mínimo 3 letras)" } }
+    if operator.len() > 60u64 { fail AppErr.BadRequest { message: "El nombre del operador es demasiado largo (máx. 60)" } }
+    if req.opening_cash_cents < 0i64 { fail AppErr.BadRequest { message: "El fondo de caja no puede ser negativo" } }
+    if req.opening_cash_cents > 100000000i64 { fail AppErr.BadRequest { message: "El fondo de caja es demasiado alto" } }
+    let existing = get_open_shift()?
+    if existing is .Some(_) { fail AppErr.Conflict { message: "Ya hay un turno abierto" } }
+    let row = try {
+        sql"INSERT INTO shifts(operator, opened_at, opening_cash_cents, status) VALUES($operator, datetime('now'), ${req.opening_cash_cents}, 'open') RETURNING id".returning_one<IdRow>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    get_shift(row.id)?
+}
+
+fn get_shift(id: i64) -> ShiftView needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts WHERE id = $id".query_one<ShiftView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+pub fn close_shift(req: CloseShiftRequest) -> ShiftView needs { sql.Db } fails { AppErr } {
+    if req.closing_cash_cents < 0i64 { fail AppErr.BadRequest { message: "El efectivo contado no puede ser negativo" } }
+    if req.closing_cash_cents > 100000000i64 { fail AppErr.BadRequest { message: "El efectivo contado es demasiado alto" } }
+    let open = get_open_shift()?
+    let shift = match open {
+        .Some(s) => s,
+        .None => fail AppErr.Conflict { message: "No hay turno abierto para cerrar" },
+    }
+    let totals = try {
+        sql"SELECT COALESCE(SUM(s.total_cents), 0) AS total_cents, COUNT(*) AS sales_count, COALESCE(SUM(CASE WHEN s.payment_method = 'efectivo' THEN s.total_cents ELSE 0 END), 0) AS cash_cents FROM sales s JOIN products p ON p.id = s.product_id WHERE s.shift_id = ${shift.id} AND p.category = 'combustible'".query_one<ShiftTotals>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let expected: i64 = shift.opening_cash_cents + totals.cash_cents
+    let difference: i64 = req.closing_cash_cents - expected
+    try {
+        let _ = sql"UPDATE shifts SET status = 'closed', closed_at = datetime('now'), closing_cash_cents = ${req.closing_cash_cents}, expected_cash_cents = $expected, difference_cents = $difference, total_sales_cents = ${totals.total_cents}, sales_count = ${totals.sales_count} WHERE id = ${shift.id}".exec()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    get_shift(shift.id)?
+}
+
+pub fn list_customers() -> Vec<CustomerView> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT id, name, document, plate, credit_limit_cents, balance_cents, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM customers ORDER BY balance_cents DESC, name".query_as<CustomerView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+pub fn create_customer(req: NewCustomer) -> CustomerView needs { sql.Db } fails { AppErr } {
+    let name: str = req.name.trim().clone()
+    let document: str = req.document.trim().clone()
+    let plate: str = std.text.ascii_upper_str(req.plate.trim()).clone()
+    if name.len() == 0u64 { fail AppErr.BadRequest { message: "El nombre es obligatorio" } }
+    if name.len() < 3u64 || !has_text_letter(name) { fail AppErr.BadRequest { message: "El nombre debe tener al menos 3 letras" } }
+    if name.len() > 80u64 { fail AppErr.BadRequest { message: "El nombre es demasiado largo (máx. 80)" } }
+    if document.len() == 0u64 { fail AppErr.BadRequest { message: "El documento es obligatorio" } }
+    if !is_document_valid(document) { fail AppErr.BadRequest { message: "El documento debe tener 8 dígitos (DNI) u 11 (RUC)" } }
+    if plate.len() > 0u64 && !is_plate_format(plate) { fail AppErr.BadRequest { message: "Placa no válida (usa formato ABC-123)" } }
+    if req.credit_limit_cents < 0i64 { fail AppErr.BadRequest { message: "El límite de crédito no puede ser negativo" } }
+    if req.credit_limit_cents > 100000000i64 { fail AppErr.BadRequest { message: "El límite de crédito es demasiado alto" } }
+    let row = try {
+        sql"INSERT INTO customers(name, document, plate, credit_limit_cents, balance_cents, created_at) VALUES($name, $document, $plate, ${req.credit_limit_cents}, 0, datetime('now')) RETURNING id".returning_one<IdRow>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    get_customer(row.id)?
+}
+
+fn get_customer(id: i64) -> CustomerView needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT id, name, document, plate, credit_limit_cents, balance_cents, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM customers WHERE id = $id".query_one<CustomerView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+pub fn pay_customer(req: PayCustomer) -> CustomerView needs { sql.Db } fails { AppErr } {
+    if req.amount_cents <= 0i64 { fail AppErr.BadRequest { message: "El pago debe ser mayor que cero" } }
+    if req.amount_cents > 100000000i64 { fail AppErr.BadRequest { message: "El pago es demasiado alto" } }
+    let customer = get_customer(req.customer_id)?
+    if req.amount_cents > customer.balance_cents {
+        fail AppErr.BadRequest { message: "El pago excede la deuda (${fmt_soles(customer.balance_cents)})" }
+    }
+    try {
+        let _ = sql"UPDATE customers SET balance_cents = balance_cents - ${req.amount_cents} WHERE id = ${req.customer_id}".exec()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    get_customer(req.customer_id)?
+}
+
+fn list_tanks_unchecked() -> Vec<ProductView> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE tank_code != '' ORDER BY id".query_as<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+fn list_alerts_unchecked() -> Vec<ProductView> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color FROM products WHERE category = 'combustible' AND stock_centi <= min_stock_centi ORDER BY id".query_as<ProductView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+fn list_week_sales() -> Vec<DaySales> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT date(s.created_at, '-5 hours') AS day, COALESCE(SUM(s.total_cents), 0) AS total_cents, COALESCE(SUM(s.quantity_centi), 0) AS quantity_centi, COUNT(*) AS count FROM sales s JOIN products p ON p.id = s.product_id WHERE p.category = 'combustible' AND date(s.created_at, '-5 hours') >= date('now', '-5 hours', '-6 days') GROUP BY date(s.created_at, '-5 hours') ORDER BY day".query_as<DaySales>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
+}
+
+pub fn dashboard() -> Dashboard needs { sql.Db } fails { AppErr } {
+    let today = try {
+        sql"SELECT COALESCE(SUM(s.total_cents), 0) AS total_cents, COALESCE(SUM(s.quantity_centi), 0) AS fuel_volume_centi, COUNT(*) AS count FROM sales s JOIN products p ON p.id = s.product_id WHERE p.category = 'combustible' AND date(s.created_at, '-5 hours') = date('now', '-5 hours')".query_one<TodayAgg>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let mix = try {
+        sql"SELECT s.payment_method AS method, COUNT(*) AS count, COALESCE(SUM(s.total_cents), 0) AS total_cents FROM sales s JOIN products p ON p.id = s.product_id WHERE p.category = 'combustible' AND date(s.created_at, '-5 hours') = date('now', '-5 hours') GROUP BY s.payment_method ORDER BY total_cents DESC".query_as<PaymentSales>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let products_count = try {
+        sql"SELECT count(*) FROM products WHERE category = 'combustible'".scalar<i64>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let customers_count = try {
+        sql"SELECT count(*) FROM customers".scalar<i64>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let credit_out = try {
+        sql"SELECT COALESCE(SUM(balance_cents), 0) FROM customers".scalar<i64>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let tanks = list_tanks_unchecked()?
+    let alerts = list_alerts_unchecked()?
+    let recent = list_sales(8i64)?
+    let week = list_week_sales()?
+    let shift = get_open_shift()?
+
+    match shift {
+        .Some(s) => {
+            let cash = try {
+                sql"SELECT COALESCE(SUM(s.total_cents), 0) FROM sales s JOIN products p ON p.id = s.product_id WHERE s.shift_id = ${s.id} AND p.category = 'combustible' AND s.payment_method = 'efectivo'".scalar<i64>()?
+            } catch {
+                e => fail map_db_error(e)
+            }
+            let change_sum = try {
+                sql"SELECT COALESCE(SUM(s.change_cents), 0) FROM sales s JOIN products p ON p.id = s.product_id WHERE s.shift_id = ${s.id} AND p.category = 'combustible' AND s.payment_method = 'efectivo'".scalar<i64>()?
+            } catch {
+                e => fail map_db_error(e)
+            }
+            let shift_total = try {
+                sql"SELECT COALESCE(SUM(s.total_cents), 0) FROM sales s JOIN products p ON p.id = s.product_id WHERE s.shift_id = ${s.id} AND p.category = 'combustible'".scalar<i64>()?
+            } catch {
+                e => fail map_db_error(e)
+            }
+            let shift_count = try {
+                sql"SELECT count(*) FROM sales s JOIN products p ON p.id = s.product_id WHERE s.shift_id = ${s.id} AND p.category = 'combustible'".scalar<i64>()?
+            } catch {
+                e => fail map_db_error(e)
+            }
+            Dashboard {
+                today_sales_cents: today.total_cents,
+                today_volume_centi: today.fuel_volume_centi,
+                today_tx: today.count,
+                shift_open: true,
+                shift_id: s.id,
+                shift_operator: s.operator,
+                shift_opened_at: s.opened_at,
+                shift_opening_cash_cents: s.opening_cash_cents,
+                shift_cash_sales_cents: cash,
+                shift_cash_received_cents: cash + change_sum,
+                shift_change_cents: change_sum,
+                shift_expected_cash_cents: s.opening_cash_cents + cash,
+                shift_total_sales_cents: shift_total,
+                shift_sales_count: shift_count,
+                products_count,
+                customers_count,
+                credit_outstanding_cents: credit_out,
+                tanks,
+                alerts,
+                recent_sales: recent,
+                payment_mix: mix,
+                week,
+            }
+        },
+        .None => Dashboard {
+            today_sales_cents: today.total_cents,
+            today_volume_centi: today.fuel_volume_centi,
+            today_tx: today.count,
+            shift_open: false,
+            shift_id: 0i64,
+            shift_operator: "",
+            shift_opened_at: "",
+            shift_opening_cash_cents: 0i64,
+            shift_cash_sales_cents: 0i64,
+            shift_cash_received_cents: 0i64,
+            shift_change_cents: 0i64,
+            shift_expected_cash_cents: 0i64,
+            shift_total_sales_cents: 0i64,
+            shift_sales_count: 0i64,
+            products_count,
+            customers_count,
+            credit_outstanding_cents: credit_out,
+            tanks,
+            alerts,
+            recent_sales: recent,
+            payment_mix: mix,
+            week,
+        },
+    }
+}
+
+pub fn report() -> ReportView needs { sql.Db } fails { AppErr } {
+    let by_product = try {
+        sql"SELECT s.product_id AS product_id, p.name AS name, p.tag AS tag, p.unit AS unit, COALESCE(SUM(s.quantity_centi), 0) AS quantity_centi, COALESCE(SUM(s.total_cents), 0) AS total_cents FROM sales s JOIN products p ON p.id = s.product_id WHERE p.category = 'combustible' AND date(s.created_at, '-5 hours') >= date('now', '-5 hours', '-6 days') GROUP BY s.product_id, p.name, p.tag, p.unit ORDER BY total_cents DESC".query_as<ProductSales>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let by_payment = try {
+        sql"SELECT s.payment_method AS method, COUNT(*) AS count, COALESCE(SUM(s.total_cents), 0) AS total_cents FROM sales s JOIN products p ON p.id = s.product_id WHERE p.category = 'combustible' AND date(s.created_at, '-5 hours') >= date('now', '-5 hours', '-6 days') GROUP BY s.payment_method ORDER BY total_cents DESC".query_as<PaymentSales>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let by_day = list_week_sales()?
+    let refills = list_refills(10i64)?
+    let refill_sum = try {
+        sql"SELECT COALESCE(SUM(r.total_cents), 0) AS total_cents FROM refills r JOIN products p ON p.id = r.product_id WHERE p.category = 'combustible' AND date(r.created_at, '-5 hours') >= date('now', '-5 hours', '-6 days')".query_one<RefillSum>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    let totals = try {
+        sql"SELECT COALESCE(SUM(s.total_cents), 0) AS total_cents, COALESCE(SUM(s.quantity_centi), 0) AS fuel_volume_centi, COUNT(*) AS count FROM sales s JOIN products p ON p.id = s.product_id WHERE p.category = 'combustible' AND date(s.created_at, '-5 hours') >= date('now', '-5 hours', '-6 days')".query_one<TodayAgg>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    ReportView {
+        by_product,
+        by_payment,
+        by_day,
+        refills,
+        refills_total_cents: refill_sum.total_cents,
+        total_sales_cents: totals.total_cents,
+        total_volume_centi: totals.fuel_volume_centi,
+        total_count: totals.count,
+    }
+}

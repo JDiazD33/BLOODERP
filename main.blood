@@ -1,0 +1,149 @@
+namespace grifo
+
+@derive(std.Json)
+struct Health {
+    pub ok: bool,
+    pub service: str,
+    pub assistant: str,
+}
+
+fn err_response(e: AppErr) -> http.Response {
+    match e {
+        AppErr.BadRequest { message } => http.Response.error_json(400, "bad_request", message),
+        AppErr.NotFound { message } => http.Response.error_json(404, "not_found", message),
+        AppErr.Conflict { message } => http.Response.error_json(409, "conflict", message),
+        AppErr.Db { detail } => http.Response.error_json(500, "db_error", detail),
+    }
+}
+
+fn parse_body<T: std.Json>(req: http.Request) -> T fails { AppErr } {
+    let parsed = try {
+        std.json.decode_bytes<T>(req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => fail AppErr.BadRequest { message: "Datos inválidos en la solicitud" },
+    }
+    parsed
+}
+
+fn handle_api(req: http.Request) -> http.Response needs { sql.Db } fails { AppErr } {
+    let rid: u32 = req.route_id()
+    match rid {
+        4u32 => http.Response.json(200, Health { ok: true, service: "El Grifo ERP", assistant: "demo" }),
+        5u32 => http.Response.json(200, dashboard()?),
+        6u32 => http.Response.json(200, list_products()?),
+        7u32 => http.Response.json(200, list_pumps()?),
+        8u32 => http.Response.json(200, list_sales(100i64)?),
+        9u32 => {
+            let body: NewSale = parse_body<NewSale>(req)?
+            http.Response.json(201, create_sale(body)?)
+        },
+        10u32 => http.Response.json(200, list_refills(30i64)?),
+        11u32 => {
+            let body: RefillRequest = parse_body<RefillRequest>(req)?
+            http.Response.json(201, refill_tank(body)?)
+        },
+        12u32 => http.Response.json(200, list_shifts(30i64)?),
+        13u32 => {
+            let body: OpenShiftRequest = parse_body<OpenShiftRequest>(req)?
+            http.Response.json(201, open_shift(body)?)
+        },
+        14u32 => {
+            let body: CloseShiftRequest = parse_body<CloseShiftRequest>(req)?
+            http.Response.json(200, close_shift(body)?)
+        },
+        15u32 => http.Response.json(200, list_customers()?),
+        16u32 => {
+            let body: NewCustomer = parse_body<NewCustomer>(req)?
+            http.Response.json(201, create_customer(body)?)
+        },
+        17u32 => {
+            let body: PayCustomer = parse_body<PayCustomer>(req)?
+            http.Response.json(200, pay_customer(body)?)
+        },
+        18u32 => http.Response.json(200, report()?),
+        19u32 => {
+            let body: AssistantAsk = parse_body<AssistantAsk>(req)?
+            http.Response.json(200, assistant_ask(body)?)
+        },
+        21u32 => {
+            let body: PriceUpdate = parse_body<PriceUpdate>(req)?
+            http.Response.json(200, update_product_price(body)?)
+        },
+        _ => fail AppErr.NotFound { message: "Ruta no encontrada" },
+    }
+}
+
+fn static_file(path: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new<u8>()
+    if data.len() == 0u64 {
+        return http.Response.text(404, "No encontrado\n")
+    }
+    http.Response.bytes(200, move data)
+        .with_content_type(content_type)
+        .with_header("Cache-Control", "no-store")
+}
+
+layer GrifoApp: http.App needs { sql.Db, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 0u32)?
+        b.add(http.Method.Get, "/app.css", 1u32)?
+        b.add(http.Method.Get, "/app.js", 2u32)?
+        b.add(http.Method.Get, "/favicon.svg", 3u32)?
+        b.add(http.Method.Get, "/api/health", 4u32)?
+        b.add(http.Method.Get, "/api/dashboard", 5u32)?
+        b.add(http.Method.Get, "/api/products", 6u32)?
+        b.add(http.Method.Get, "/api/pumps", 7u32)?
+        b.add(http.Method.Get, "/api/sales", 8u32)?
+        b.add(http.Method.Post, "/api/sales", 9u32)?
+        b.add(http.Method.Get, "/api/refills", 10u32)?
+        b.add(http.Method.Post, "/api/refills", 11u32)?
+        b.add(http.Method.Get, "/api/shifts", 12u32)?
+        b.add(http.Method.Post, "/api/shifts/open", 13u32)?
+        b.add(http.Method.Post, "/api/shifts/close", 14u32)?
+        b.add(http.Method.Get, "/api/customers", 15u32)?
+        b.add(http.Method.Post, "/api/customers", 16u32)?
+        b.add(http.Method.Post, "/api/customers/pay", 17u32)?
+        b.add(http.Method.Get, "/api/reports", 18u32)?
+        b.add(http.Method.Post, "/api/assistant", 19u32)?
+        b.add(http.Method.Get, "/favicon.ico", 20u32)?
+        b.add(http.Method.Post, "/api/products/price", 21u32)?
+        b.add(http.Method.Get, "/fonts/anton.woff2", 22u32)?
+        b.add(http.Method.Get, "/fonts/openmono-regular-latin.woff2", 23u32)?
+        b.add(http.Method.Get, "/fonts/openmono-bold-latin.woff2", 24u32)?
+        b.add(http.Method.Get, "/fonts/openmono-kinky-400.woff2", 25u32)?
+        b.add(http.Method.Get, "/fonts/openmono-brand-700.woff2", 26u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let rid: u32 = req.route_id()
+        if rid == 0u32 { return static_file("web/index.html", "text/html; charset=utf-8") }
+        if rid == 1u32 { return static_file("web/app.css", "text/css; charset=utf-8") }
+        if rid == 2u32 { return static_file("web/app.js", "text/javascript; charset=utf-8") }
+        if rid == 3u32 || rid == 20u32 { return static_file("web/favicon.svg", "image/svg+xml") }
+        if rid == 22u32 { return static_file("web/fonts/anton.woff2", "font/woff2") }
+        if rid == 23u32 { return static_file("web/fonts/openmono-regular-latin.woff2", "font/woff2") }
+        if rid == 24u32 { return static_file("web/fonts/openmono-bold-latin.woff2", "font/woff2") }
+        if rid == 25u32 { return static_file("web/fonts/openmono-kinky-400.woff2", "font/woff2") }
+        if rid == 26u32 { return static_file("web/fonts/openmono-brand-700.woff2", "font/woff2") }
+        try {
+            handle_api(req)?
+        } catch {
+            e => err_response(e),
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, sql.Error, http.RouteConflict } {
+    provide { std.sys.Host, sql.sqlite.Open("grifo.db", .{}), GrifoApp } {
+        init_schema()?
+        let seeded: bool = seed_if_empty()?
+        if seeded {
+            std.sys.Stdio.eprintln("Base demo creada en grifo.db")
+        }
+        std.sys.Stdio.eprintln("El Grifo · Blood ERP -> http://127.0.0.1:8080")
+        http.serve(8080)?
+    }
+}

@@ -1,0 +1,199 @@
+namespace grifo
+
+/// Normaliza texto para búsqueda por palabras clave: minúsculas y sin tildes.
+fn normalize_text(s: str) -> str {
+    let lower: str = std.text.ascii_lower_str(s)
+    let out: str = lower.replace("á", "a")
+    out = out.replace("é", "e")
+    out = out.replace("í", "i")
+    out = out.replace("ó", "o")
+    out = out.replace("ú", "u")
+    out = out.replace("ü", "u")
+    out.trim().clone()
+}
+
+fn has_any(msg: str, words: Vec<str>) -> bool {
+    for w in words {
+        if msg.contains(w) { return true }
+    }
+    false
+}
+
+fn tank_tag_for(msg: str) -> str {
+    if msg.contains("gnv") { "GNV" }
+    else if msg.contains("glp") { "GLP" }
+    else if msg.contains("diesel") { "DB5" }
+    else if msg.contains("95") { "G95" }
+    else if msg.contains("90") { "G90" }
+    else { "" }
+}
+
+fn answer_stock(msg: str) -> str needs { sql.Db } fails { AppErr } {
+    let products = list_products()?
+    let tag: str = tank_tag_for(msg)
+    let only_fuels: bool = tag != "" || has_any(msg, ["tanque", "combustible", "gasohol", "diesel", "glp", "gnv"])
+    let out: str = if tag != "" {
+        "Nivel del producto seleccionado:\n"
+    } else if only_fuels {
+        "Nivel de los tanques:\n"
+    } else {
+        "Inventario actual:\n"
+    }
+    let shown: i64 = 0i64
+    for p in products {
+        if tag != "" && p.tag != tag { continue }
+        if tag == "" && only_fuels && p.tank_code.len() == 0u64 { continue }
+        shown += 1i64
+        if p.tank_code.len() > 0u64 && p.capacity_centi > 0i64 {
+            let pct: i64 = p.stock_centi * 100i64 / p.capacity_centi
+            let estado: str = if p.stock_centi <= p.min_stock_centi { "ALERTA: nivel bajo mínimo" } else { "nivel OK" }
+            out.push("• ${p.name} (${p.tank_code}): ${fmt_qty(p.stock_centi, p.unit)} de ${fmt_qty(p.capacity_centi, p.unit)} (${pct}%) — $estado\n")
+        } else {
+            let estado: str = if p.stock_centi <= p.min_stock_centi { "ALERTA: stock bajo" } else { "stock OK" }
+            out.push("• ${p.name}: ${fmt_qty(p.stock_centi, p.unit)} disponibles (mínimo ${fmt_qty(p.min_stock_centi, p.unit)}) — $estado\n")
+        }
+    }
+    if shown == 0i64 {
+        out.push("No encontré ese producto en el catálogo.\n")
+    }
+    out
+}
+
+fn answer_summary() -> str needs { sql.Db } fails { AppErr } {
+    let d = dashboard()?
+    let out: str = "Resumen de hoy:\n"
+    out.push("• Ventas: ${fmt_soles(d.today_sales_cents)} en ${d.today_tx} operaciones.\n")
+    let gal: str = "gal"
+    out.push("• Volumen de combustible: ${fmt_qty(d.today_volume_centi, gal)}.\n")
+    if d.shift_open {
+        out.push("• Turno abierto de ${d.shift_operator}: ${d.shift_sales_count} ventas por ${fmt_soles(d.shift_total_sales_cents)}.\n")
+        out.push("• Efectivo esperado en caja: ${fmt_soles(d.shift_expected_cash_cents)}.\n")
+    } else {
+        out.push("• No hay turno abierto en este momento.\n")
+    }
+    if d.alerts.len() > 0u64 {
+        out.push("• ${d.alerts.len()} producto(s) en nivel bajo; revisa tanques.\n")
+    } else {
+        out.push("• Ningún producto está por debajo del mínimo.\n")
+    }
+    out.push("• Cartera por cobrar: ${fmt_soles(d.credit_outstanding_cents)}.\n")
+    out
+}
+
+fn answer_credit() -> str needs { sql.Db } fails { AppErr } {
+    let customers = list_customers()?
+    let total: i64 = 0i64
+    let out: str = "Cartera de clientes:\n"
+    let with_debt: i64 = 0i64
+    for c in customers {
+        if c.balance_cents > 0i64 {
+            with_debt += 1i64
+            total += c.balance_cents
+            let pct: i64 = if c.credit_limit_cents > 0i64 { c.balance_cents * 100i64 / c.credit_limit_cents } else { 100i64 }
+            out.push("• ${c.name}: debe ${fmt_soles(c.balance_cents)} de un límite de ${fmt_soles(c.credit_limit_cents)} (${pct}%).\n")
+        }
+    }
+    if with_debt == 0i64 {
+        "No hay clientes con deuda pendiente. Total por cobrar: S/ 0.00.\n"
+    } else {
+        out.push("Total por cobrar: ${fmt_soles(total)}.\n")
+        out
+    }
+}
+
+/// Convierte un timestamp UTC ISO de SQLite a "dd/mm hh:mm" en hora Perú (UTC-5).
+fn fmt_local_time(iso: str) -> str needs { sql.Db } {
+    let out: str = try {
+        sql"SELECT strftime('%d/%m %H:%M', ${iso}, '-5 hours')".scalar<str>()?
+    } catch {
+        e => iso.clone()
+    }
+    out
+}
+
+fn answer_shift() -> str needs { sql.Db } fails { AppErr } {
+    let dash = dashboard()?
+    let out: str = if dash.shift_open {
+        "Turno en curso:\n"
+    } else {
+        "Caja y turnos:\n"
+    }
+    if !dash.shift_open {
+        out.push("• No hay turno abierto. Abre la caja en la pestaña Turnos y caja antes de vender.\n")
+        out.push("• Ventas de hoy: ${fmt_soles(dash.today_sales_cents)} en ${dash.today_tx} operaciones.\n")
+        out
+    } else {
+        out.push("• Operador: ${dash.shift_operator} (turno #${dash.shift_id}, abierto el ${fmt_local_time(dash.shift_opened_at)} hora Perú).\n")
+        out.push("• Fondo inicial: ${fmt_soles(dash.shift_opening_cash_cents)}.\n")
+        out.push("• Ventas en efectivo del turno: ${fmt_soles(dash.shift_cash_sales_cents)}.\n")
+        out.push("• Efectivo esperado al cierre: ${fmt_soles(dash.shift_expected_cash_cents)}.\n")
+        out.push("• Ventas totales del turno: ${fmt_soles(dash.shift_total_sales_cents)} (${dash.shift_sales_count} operaciones).\n")
+        out
+    }
+}
+
+fn answer_prices() -> str needs { sql.Db } fails { AppErr } {
+    let products = list_products()?
+    let out: str = "Lista de precios vigente:\n"
+    for p in products {
+        out.push("• ${p.name}: ${fmt_soles(p.price_cents)} por ${p.unit}.\n")
+    }
+    out
+}
+
+fn answer_help() -> str {
+    let out: str = "Soy Gotita, tu asistente del grifo. Puedo ayudarte con:\n"
+    out.push("• \"¿Cómo están los tanques?\" o \"¿Cuánto Gasohol 95 queda?\"\n")
+    out.push("• \"Resumen de ventas de hoy\" o \"¿Cómo va el turno?\"\n")
+    out.push("• \"¿Quién debe crédito?\" o \"¿Cuánto hay en caja?\"\n")
+    out.push("• \"Precios de combustibles\"\n")
+    out.push("También puedes registrar ventas, descargas de tanque y cierres desde las pestañas de arriba.\n")
+    out
+}
+
+fn suggestions_for(topic: str) -> Vec<str> {
+    match topic {
+        "stock" => ["¿Cómo va el turno?", "Ver tanques", "¿Quién debe crédito?"],
+        "credit" => ["Ver clientes", "Resumen de ventas de hoy", "¿Cómo están los tanques?"],
+        "shift" => ["Resumen de ventas de hoy", "¿Quién debe crédito?", "Precios de combustibles"],
+        "prices" => ["¿Cómo están los tanques?", "Resumen de ventas de hoy", "¿Cuánto hay en caja?"],
+        _ => ["Resumen de ventas de hoy", "¿Cómo están los tanques?", "¿Quién debe crédito?"],
+    }
+}
+
+/// Respuesta del asistente en modo demo (sin API externa).
+fn assistant_demo(message: str) -> AssistantReply needs { sql.Db } fails { AppErr } {
+    let msg: str = normalize_text(message)
+    if msg.len() == 0u64 {
+        fail AppErr.BadRequest { message: "Escribe una pregunta para el asistente" }
+    }
+    if has_any(msg, ["hola", "ayuda", "que puedes", "como funciona", "buenos dias", "buenas tardes"]) {
+        return AssistantReply { reply: answer_help(), suggestions: suggestions_for("help") }
+    }
+    if has_any(msg, ["precio", "tarifa", "cuanto cuesta", "lista"]) {
+        return AssistantReply { reply: answer_prices()?, suggestions: suggestions_for("prices") }
+    }
+    if has_any(msg, ["tanque", "stock", "inventario", "gasohol", "diesel", "glp", "gnv", "combustible", "nivel", "queda"]) {
+        let reply: str = answer_stock(msg)?
+        return AssistantReply { reply, suggestions: suggestions_for("stock") }
+    }
+    if has_any(msg, ["credito", "cliente", "cartera", "deuda", "debe", "cobrar"]) {
+        return AssistantReply { reply: answer_credit()?, suggestions: suggestions_for("credit") }
+    }
+    if has_any(msg, ["caja", "turno", "cierre", "arqueo", "efectivo", "fondo"]) {
+        return AssistantReply { reply: answer_shift()?, suggestions: suggestions_for("shift") }
+    }
+    if has_any(msg, ["venta", "ingreso", "resumen", "hoy", "facturacion", "como va", "reporte"]) {
+        return AssistantReply { reply: answer_summary()?, suggestions: suggestions_for("summary") }
+    }
+    AssistantReply { reply: answer_summary()?, suggestions: suggestions_for("default") }
+}
+
+/// Punto de entrada del asistente. Ahora responde en modo demo usando SQLite local.
+/// Integración futura con Gemini (siempre del lado servidor, nunca en el navegador):
+/// leer `GEMINI_API_KEY` del entorno, llamar a `generativelanguage.googleapis.com`
+/// con un modelo económico (p. ej. `gemini-2.5-flash-lite`) pasando este resumen como contexto,
+/// y caer a `assistant_demo` si no hay clave o falla la red.
+pub fn assistant_ask(req: AssistantAsk) -> AssistantReply needs { sql.Db } fails { AppErr } {
+    assistant_demo(req.message)?
+}

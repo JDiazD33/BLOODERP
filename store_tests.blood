@@ -1,0 +1,582 @@
+namespace grifo
+
+fn app_err_text(e: AppErr) -> str {
+    match e {
+        AppErr.BadRequest { message } => message.clone(),
+        AppErr.NotFound { message } => message.clone(),
+        AppErr.Conflict { message } => message.clone(),
+        AppErr.Db { detail } => detail.clone(),
+    }
+}
+
+fn sale_req(product_id: i64, qty: i64, method: str, pump_id: i64, customer_id: i64) -> NewSale {
+    NewSale {
+        product_id: product_id,
+        quantity_centi: qty,
+        payment_method: method.clone(),
+        pump_id: pump_id,
+        customer_id: customer_id,
+        plate: "",
+    }
+}
+
+fn sale_err(req: NewSale) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = create_sale(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn refill_err(req: RefillRequest) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = refill_tank(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn price_err(req: PriceUpdate) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = update_product_price(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn pay_err(req: PayCustomer) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = pay_customer(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn customer_err(req: NewCustomer) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = create_customer(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn open_err(req: OpenShiftRequest) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = open_shift(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn close_err(req: CloseShiftRequest) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = close_shift(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn ask_err(req: AssistantAsk) -> str needs { sql.Db } {
+    let msg: str = try {
+        let _ = assistant_ask(req)?
+        "ok"
+    } catch {
+        e => app_err_text(e)
+    }
+    msg
+}
+
+fn customer_by_id(id: i64) -> CustomerView needs { sql.Db } fails { AppErr } {
+    let rows = list_customers()?
+    for c in rows {
+        if c.id == id { return c.clone() }
+    }
+    fail AppErr.NotFound { message: "Cliente no encontrado" }
+}
+
+fn setup() -> () needs { sql.Db } fails { sql.Error } {
+    init_schema()?
+    let seeded: bool = seed_if_empty()?
+    if !seeded { fail sql.Error.Constraint }
+}
+
+test "seed carga catálogo, surtidores, clientes y turno abierto" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        assert !seed_if_empty()?
+        let products = list_products()?
+        assert products.len() == 5u64
+        assert products[0u64].name == "Gasohol 90"
+        for p in products {
+            assert p.category == "combustible"
+            assert p.tank_code.len() > 0u64
+            assert p.capacity_centi > 0i64
+        }
+        let total_products = sql"SELECT count(*) FROM products".scalar<i64>()?
+        assert total_products == 5i64
+        let pumps = list_pumps()?
+        assert pumps.len() == 15u64
+        assert pumps[0u64].price_cents == 2230i64
+        assert pumps[0u64].station == "Estación 1"
+        assert pumps[5u64].id == 6i64
+        assert pumps[5u64].station == "Estación 2"
+        assert pumps[5u64].product_id == 1i64
+        assert pumps[10u64].station == "Estación 3"
+        assert pumps[10u64].product_id == 1i64
+        let customers = list_customers()?
+        assert customers.len() == 4u64
+        let debt = sql"SELECT COALESCE(SUM(balance_cents), 0) FROM customers".scalar<i64>()?
+        assert debt == 47800i64
+        let d = dashboard()?
+        assert d.shift_open
+        assert d.shift_operator == "Ana Torres"
+        assert d.shift_id > 0i64
+        assert d.products_count == 5i64
+        assert d.tanks.len() == 5u64
+        assert d.today_sales_cents > 0i64
+        assert d.today_tx == 6i64
+        assert d.shift_sales_count == 6i64
+        assert d.credit_outstanding_cents == 47800i64
+        assert d.week.len() >= 6u64
+    }
+}
+
+test "venta al contado descuenta stock y suma a la caja del turno" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let stock_before = sql"SELECT stock_centi FROM products WHERE id = 1".scalar<i64>()?
+        let d0 = dashboard()?
+        let sale = create_sale(NewSale {
+            product_id: 1i64,
+            quantity_centi: 500i64,
+            payment_method: "efectivo",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "abc-123",
+        })?
+        assert sale.total_cents == 11150i64
+        assert sale.unit_price_cents == 2230i64
+        assert sale.quantity_centi == 500i64
+        assert sale.payment_method == "efectivo"
+        assert sale.product_tag == "G90"
+        assert sale.product_name == "Gasohol 90"
+        assert sale.plate == "ABC-123"
+        assert sale.customer_name == ""
+        assert sale.pump_name.contains("Surtidor 1")
+        assert sale.shift_id == d0.shift_id
+        let stock_after = sql"SELECT stock_centi FROM products WHERE id = 1".scalar<i64>()?
+        assert stock_after == stock_before - 500i64
+        let d1 = dashboard()?
+        assert d1.today_sales_cents == d0.today_sales_cents + 11150i64
+        assert d1.shift_cash_sales_cents == d0.shift_cash_sales_cents + 11150i64
+        assert d1.shift_expected_cash_cents == d0.shift_expected_cash_cents + 11150i64
+        assert d1.today_tx == d0.today_tx + 1i64
+        assert d1.recent_sales[0u64].id == sale.id
+        let sales = list_sales(5i64)?
+        assert sales[0u64].id == sale.id
+        let recent = list_sales(0i64)?
+        assert recent.len() >= 40u64
+        let hist = sales[1u64]
+        assert hist.product_tag != "ACE"
+        assert hist.product_tag != "AGU"
+    }
+}
+
+test "venta a crédito valida cliente, límite y pagos de cartera" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let sale = create_sale(sale_req(1i64, 500i64, "credito", 1i64, 4i64))?
+        assert sale.total_cents == 11150i64
+        assert sale.customer_name == "Carlos Mendoza"
+        assert sale.payment_method == "credito"
+        let c1 = customer_by_id(4i64)?
+        assert c1.balance_cents == 11150i64
+        let msg = sale_err(sale_req(1i64, 500i64, "credito", 1i64, 4i64))
+        assert msg == "Límite de crédito excedido para Carlos Mendoza"
+        let msg2 = sale_err(sale_req(1i64, 100i64, "credito", 1i64, 0i64))
+        assert msg2 == "Elige un cliente para venta a crédito"
+        let c2 = pay_customer(PayCustomer { customer_id: 4i64, amount_cents: 5000i64 })?
+        assert c2.balance_cents == 6150i64
+        let msg3 = pay_err(PayCustomer { customer_id: 4i64, amount_cents: 999999i64 })
+        assert msg3.contains("excede la deuda")
+        let msg4 = pay_err(PayCustomer { customer_id: 4i64, amount_cents: 0i64 })
+        assert msg4 == "El pago debe ser mayor que cero"
+        let c3 = pay_customer(PayCustomer { customer_id: 4i64, amount_cents: 6150i64 })?
+        assert c3.balance_cents == 0i64
+    }
+}
+
+test "venta rechaza stock insuficiente, surtidor incorrecto y datos inválidos" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let glp_before = sql"SELECT stock_centi FROM products WHERE id = 4".scalar<i64>()?
+        let msg = sale_err(sale_req(4i64, 200000i64, "efectivo", 4i64, 0i64))
+        assert msg.contains("Stock insuficiente de GLP")
+        let glp_after = sql"SELECT stock_centi FROM products WHERE id = 4".scalar<i64>()?
+        assert glp_after == glp_before
+        let msg2 = sale_err(sale_req(2i64, 100i64, "efectivo", 1i64, 0i64))
+        assert msg2 == "Ese surtidor no despacha Gasohol 95"
+        let msg3 = sale_err(sale_req(1i64, 0i64, "efectivo", 1i64, 0i64))
+        assert msg3 == "La cantidad debe ser mayor que cero"
+        let msg4 = sale_err(sale_req(1i64, 100i64, "bitcoin", 1i64, 0i64))
+        assert msg4 == "Medio de pago no válido"
+        let msg5 = sale_err(sale_req(1i64, 100i64, "efectivo", 999i64, 0i64))
+        assert msg5 == "Surtidor no válido"
+        let msg6 = sale_err(sale_req(1i64, 100i64, "efectivo", 1i64, 999i64))
+        assert msg6 == "Cliente no encontrado"
+        let msg7 = sale_err(NewSale { product_id: 1i64, quantity_centi: 100i64, payment_method: "efectivo", pump_id: 1i64, customer_id: 0i64, plate: "ABC123" })
+        assert msg7 == "Placa no válida (usa formato ABC-123)"
+        let msg8 = sale_err(NewSale { product_id: 1i64, quantity_centi: 100i64, payment_method: "efectivo", pump_id: 1i64, customer_id: 0i64, plate: "AB-12" })
+        assert msg8 == "Placa no válida (usa formato ABC-123)"
+        let _ = sql"INSERT INTO products(id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color) VALUES(6, 'Aceite 20W-50', 'ACE', 'tienda', 'und', 3500, 10000, 0, 600, '', 'lav')".exec()?
+        let msg9 = sale_err(sale_req(6i64, 100i64, "efectivo", 0i64, 0i64))
+        assert msg9 == "Solo se venden combustibles"
+        let visible = list_products()?
+        assert visible.len() == 5u64
+        let msg10 = price_err(PriceUpdate { product_id: 6i64, price_cents: 3600i64 })
+        assert msg10 == "Registro no encontrado"
+    }
+}
+
+test "descarga suma stock, registra costo y respeta capacidad" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let msg0 = refill_err(RefillRequest { product_id: 4i64, quantity_centi: 50000i64, unit_cost_cents: 650i64, supplier: "   " })
+        assert msg0 == "Indica el proveedor o guía de descarga"
+        let msgs = refill_err(RefillRequest { product_id: 4i64, quantity_centi: 50000i64, unit_cost_cents: 650i64, supplier: " ab " })
+        assert msgs == "Escribe un proveedor o guía válido"
+        let _ = sql"INSERT INTO products(id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color) VALUES(6, 'Aceite 20W-50', 'ACE', 'tienda', 'und', 3500, 10000, 0, 600, '', 'lav')".exec()?
+        let msg1 = refill_err(RefillRequest { product_id: 6i64, quantity_centi: 100i64, unit_cost_cents: 650i64, supplier: "Proveedor" })
+        assert msg1 == "Solo los combustibles tienen tanque asociado"
+        let msg6 = refill_err(RefillRequest { product_id: 999i64, quantity_centi: 100i64, unit_cost_cents: 650i64, supplier: "Proveedor" })
+        assert msg6 == "Registro no encontrado"
+        let before = sql"SELECT stock_centi FROM products WHERE id = 4".scalar<i64>()?
+        let updated = refill_tank(RefillRequest { product_id: 4i64, quantity_centi: 50000i64, unit_cost_cents: 650i64, supplier: "Petroperú · guía 001" })?
+        assert updated.id == 4i64
+        assert updated.stock_centi == before + 50000i64
+        let refills = list_refills(10i64)?
+        assert refills.len() == 1u64
+        assert refills[0u64].quantity_centi == 50000i64
+        assert refills[0u64].unit_cost_cents == 650i64
+        assert refills[0u64].total_cents == 325000i64
+        assert refills[0u64].supplier == "Petroperú · guía 001"
+        assert refills[0u64].product_name == "GLP"
+        let msg2 = refill_err(RefillRequest { product_id: 4i64, quantity_centi: 200000i64, unit_cost_cents: 650i64, supplier: "Proveedor" })
+        assert msg2.contains("excede la capacidad")
+        let msg3 = refill_err(RefillRequest { product_id: 1i64, quantity_centi: 100i64, unit_cost_cents: -1i64, supplier: "Proveedor" })
+        assert msg3 == "El costo no puede ser negativo"
+        let msg4 = refill_err(RefillRequest { product_id: 1i64, quantity_centi: 0i64, unit_cost_cents: 650i64, supplier: "Proveedor" })
+        assert msg4 == "La cantidad debe ser mayor que cero"
+        let r = report()?
+        assert r.refills_total_cents == 325000i64
+        assert r.refills[0u64].id == refills[0u64].id
+    }
+}
+
+test "turno: cierre calcula diferencia, bloquea ventas y permite reapertura" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let d = dashboard()?
+        assert d.shift_open
+        let expected = d.shift_expected_cash_cents
+        let closed = close_shift(CloseShiftRequest { closing_cash_cents: expected + 150i64 })?
+        assert closed.status == "closed"
+        assert closed.expected_cash_cents == expected
+        assert closed.closing_cash_cents == expected + 150i64
+        assert closed.difference_cents == 150i64
+        assert closed.total_sales_cents == d.shift_total_sales_cents
+        assert closed.sales_count == d.shift_sales_count
+        assert closed.closed_at.len() > 0u64
+        let d2 = dashboard()?
+        assert !d2.shift_open
+        assert d2.shift_expected_cash_cents == 0i64
+        assert d2.shift_id == 0i64
+        let msg = sale_err(sale_req(1i64, 100i64, "efectivo", 1i64, 0i64))
+        assert msg == "No hay un turno abierto. Abre la caja primero."
+        let msgc = close_err(CloseShiftRequest { closing_cash_cents: 1000i64 })
+        assert msgc == "No hay turno abierto para cerrar"
+        let msgo = open_err(OpenShiftRequest { operator: "   ", opening_cash_cents: 0i64 })
+        assert msgo == "Escribe el nombre del operador"
+        let msgo2 = open_err(OpenShiftRequest { operator: "1234", opening_cash_cents: 0i64 })
+        assert msgo2 == "Nombre de operador no válido (mínimo 3 letras)"
+        let msgo3 = open_err(OpenShiftRequest { operator: "Al", opening_cash_cents: 0i64 })
+        assert msgo3 == "Nombre de operador no válido (mínimo 3 letras)"
+        let msgn = open_err(OpenShiftRequest { operator: "Luis Paredes", opening_cash_cents: -5i64 })
+        assert msgn == "El fondo de caja no puede ser negativo"
+        let msgclose0 = close_err(CloseShiftRequest { closing_cash_cents: -1i64 })
+        assert msgclose0 == "El efectivo contado no puede ser negativo"
+        let opened = open_shift(OpenShiftRequest { operator: "Luis Paredes", opening_cash_cents: 30000i64 })?
+        assert opened.status == "open"
+        assert opened.operator == "Luis Paredes"
+        assert opened.opening_cash_cents == 30000i64
+        assert opened.id > closed.id
+        let msgopen = open_err(OpenShiftRequest { operator: "Otro", opening_cash_cents: 0i64 })
+        assert msgopen == "Ya hay un turno abierto"
+        let shifts = list_shifts(30i64)?
+        assert shifts.len() >= 9u64
+        assert shifts[0u64].id == opened.id
+        assert shifts[1u64].id == closed.id
+        let sale = create_sale(sale_req(1i64, 100i64, "efectivo", 1i64, 0i64))?
+        assert sale.shift_id == opened.id
+        let d3 = dashboard()?
+        assert d3.shift_open
+        assert d3.shift_id == opened.id
+        assert d3.shift_cash_sales_cents == 2230i64
+        assert d3.shift_expected_cash_cents == 32230i64
+    }
+}
+
+test "precios, clientes y reportes consolidan el periodo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let r0 = report()?
+        let g90_before: i64 = 0i64
+        for p in r0.by_product {
+            if p.name == "Gasohol 90" { g90_before = p.total_cents }
+        }
+        assert g90_before > 0i64
+        let msg = price_err(PriceUpdate { product_id: 1i64, price_cents: 0i64 })
+        assert msg == "El precio debe ser mayor que cero"
+        let msg2 = price_err(PriceUpdate { product_id: 999i64, price_cents: 2300i64 })
+        assert msg2 == "Registro no encontrado"
+        let updated = update_product_price(PriceUpdate { product_id: 1i64, price_cents: 2350i64 })?
+        assert updated.price_cents == 2350i64
+        assert updated.name == "Gasohol 90"
+        let sale = create_sale(sale_req(1i64, 200i64, "efectivo", 1i64, 0i64))?
+        assert sale.unit_price_cents == 2350i64
+        assert sale.total_cents == 4700i64
+        let r1 = report()?
+        assert r1.total_count == r0.total_count + 1i64
+        assert r1.total_sales_cents == r0.total_sales_cents + 4700i64
+        let g90_after: i64 = 0i64
+        for p in r1.by_product {
+            if p.name == "Gasohol 90" { g90_after = p.total_cents }
+        }
+        assert g90_after == g90_before + 4700i64
+        assert r1.by_payment.len() > 0u64
+        assert r1.by_day.len() > 0u64
+        let msgc = customer_err(NewCustomer { name: " ", document: "123", plate: "", credit_limit_cents: 0i64 })
+        assert msgc == "El nombre es obligatorio"
+        let msgc2 = customer_err(NewCustomer { name: "A1", document: "12345678", plate: "", credit_limit_cents: 0i64 })
+        assert msgc2 == "El nombre debe tener al menos 3 letras"
+        let msgc3 = customer_err(NewCustomer { name: "1234", document: "12345678", plate: "", credit_limit_cents: 0i64 })
+        assert msgc3 == "El nombre debe tener al menos 3 letras"
+        let msgd = customer_err(NewCustomer { name: "Sin Doc", document: " ", plate: "", credit_limit_cents: 0i64 })
+        assert msgd == "El documento es obligatorio"
+        let msgd2 = customer_err(NewCustomer { name: "Doc Corto", document: "123", plate: "", credit_limit_cents: 0i64 })
+        assert msgd2 == "El documento debe tener 8 dígitos (DNI) u 11 (RUC)"
+        let msgd3 = customer_err(NewCustomer { name: "Doc Letras", document: "1234567a", plate: "", credit_limit_cents: 0i64 })
+        assert msgd3 == "El documento debe tener 8 dígitos (DNI) u 11 (RUC)"
+        let msgp0 = customer_err(NewCustomer { name: "Placa Mala", document: "12345678", plate: "ABC123", credit_limit_cents: 0i64 })
+        assert msgp0 == "Placa no válida (usa formato ABC-123)"
+        let msgl = customer_err(NewCustomer { name: "Negativo", document: "12345678", plate: "", credit_limit_cents: -1i64 })
+        assert msgl == "El límite de crédito no puede ser negativo"
+        let c = create_customer(NewCustomer { name: "Grifo Sur EIRL", document: "20555555555", plate: "x1x-111", credit_limit_cents: 50000i64 })?
+        assert c.id == 5i64
+        assert c.plate == "X1X-111"
+        assert c.balance_cents == 0i64
+        assert c.credit_limit_cents == 50000i64
+        let msgp = pay_err(PayCustomer { customer_id: c.id, amount_cents: 100i64 })
+        assert msgp == "El pago excede la deuda (S/ 0.00)"
+        let credit_sale = create_sale(sale_req(5i64, 400i64, "credito", 0i64, c.id))?
+        assert credit_sale.total_cents == 1160i64
+        assert credit_sale.pump_name == "Mostrador"
+        assert credit_sale.customer_name == "Grifo Sur EIRL"
+        let after = customer_by_id(c.id)?
+        assert after.balance_cents == 1160i64
+        let msgpago = pay_err(PayCustomer { customer_id: c.id, amount_cents: 200000000i64 })
+        assert msgpago == "El pago es demasiado alto"
+    }
+}
+
+test "asistente demo responde con datos reales del grifo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let tanks = assistant_ask(AssistantAsk { message: "¿Cómo están los tanques?" })?
+        assert tanks.reply.contains("Gasohol 90")
+        assert tanks.reply.contains("Diésel B5 S-50")
+        assert tanks.reply.contains("Nivel de los tanques")
+        assert tanks.suggestions.len() >= 2u64
+        let g95 = assistant_ask(AssistantAsk { message: "¿Cuánto Gasohol 95 queda?" })?
+        assert g95.reply.contains("Gasohol 95")
+        assert !g95.reply.contains("Gasohol 90")
+        let credit = assistant_ask(AssistantAsk { message: "¿Quién debe más?" })?
+        assert credit.reply.contains("Transportes Moche SAC")
+        assert credit.reply.contains("S/ 478.00")
+        assert credit.reply.contains("Total por cobrar: S/ 478.00")
+        let shift = assistant_ask(AssistantAsk { message: "¿Cómo va la caja del turno?" })?
+        assert shift.reply.contains("Ana Torres")
+        assert shift.reply.contains("Efectivo esperado al cierre")
+        assert shift.reply.contains("hora Perú")
+        assert !shift.reply.contains("T17:")
+        let prices = assistant_ask(AssistantAsk { message: "Precios de combustibles" })?
+        assert prices.reply.contains("Gasohol 95: S/ 23.90")
+        assert prices.reply.contains("GLP: S/ 7.90")
+        assert prices.reply.contains("GNV: S/ 2.90")
+        assert !prices.reply.contains("Aceite")
+        assert !prices.reply.contains("Agua")
+        let summary = assistant_ask(AssistantAsk { message: "Resumen de ventas de hoy" })?
+        assert summary.reply.contains("Resumen de hoy")
+        assert summary.reply.contains("Ventas:")
+        assert summary.reply.contains("Cartera por cobrar")
+        assert summary.reply.contains("Turno abierto de Ana Torres")
+        let help = assistant_ask(AssistantAsk { message: "hola" })?
+        assert help.reply.contains("Soy Gotita")
+        let msg = ask_err(AssistantAsk { message: "   " })
+        assert msg == "Escribe una pregunta para el asistente"
+    }
+}
+
+test "venta por monto en soles calcula volumen y vuelto en efectivo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let stock_before = sql"SELECT stock_centi FROM products WHERE id = 1".scalar<i64>()?
+        let d0 = dashboard()?
+        let sale = create_sale(NewSale {
+            product_id: 1i64,
+            quantity_centi: 0i64,
+            payment_method: "efectivo",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 2000i64,
+            cash_received_cents: 5000i64,
+        })?
+        assert sale.sale_mode == "monto"
+        assert sale.total_cents == 2000i64
+        assert sale.quantity_centi == 90i64
+        assert sale.unit_price_cents == 2230i64
+        assert sale.cash_received_cents == 5000i64
+        assert sale.change_cents == 3000i64
+        let stock_after = sql"SELECT stock_centi FROM products WHERE id = 1".scalar<i64>()?
+        assert stock_after == stock_before - 90i64
+        let d1 = dashboard()?
+        assert d1.shift_cash_sales_cents == d0.shift_cash_sales_cents + 2000i64
+        assert d1.shift_expected_cash_cents == d0.shift_expected_cash_cents + 2000i64
+        assert d1.shift_change_cents == d0.shift_change_cents + 3000i64
+        assert d1.shift_cash_received_cents == d0.shift_cash_received_cents + 5000i64
+        let listed = list_sales(10i64)?
+        assert listed.len() > 0u64
+        assert listed[0].sale_mode == "monto"
+        assert listed[0].cash_received_cents == 5000i64
+        assert listed[0].change_cents == 3000i64
+
+        let exact = create_sale(NewSale {
+            product_id: 2i64,
+            quantity_centi: 0i64,
+            payment_method: "efectivo",
+            pump_id: 2i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 5000i64,
+        })?
+        assert exact.sale_mode == "monto"
+        assert exact.total_cents == 5000i64
+        assert exact.quantity_centi == 209i64
+        assert exact.cash_received_cents == 5000i64
+        assert exact.change_cents == 0i64
+        let d2 = dashboard()?
+        assert d2.shift_change_cents == d1.shift_change_cents
+        assert d2.shift_cash_received_cents == d1.shift_cash_received_cents + 5000i64
+
+        let msgc = sale_err(NewSale {
+            product_id: 1i64,
+            quantity_centi: 0i64,
+            payment_method: "efectivo",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 2000i64,
+            cash_received_cents: 1000i64,
+        })
+        assert msgc == "El efectivo recibido no alcanza el total"
+        let msgz = sale_err(NewSale {
+            product_id: 1i64,
+            quantity_centi: 0i64,
+            payment_method: "efectivo",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 0i64,
+        })
+        assert msgz == "El monto debe ser mayor que cero"
+        let msgs = sale_err(NewSale {
+            product_id: 4i64,
+            quantity_centi: 0i64,
+            payment_method: "efectivo",
+            pump_id: 4i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 10000000i64,
+        })
+        assert msgs.contains("Stock insuficiente de GLP")
+        let msgm = sale_err(NewSale {
+            product_id: 1i64,
+            quantity_centi: 0i64,
+            payment_method: "tarjeta",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 2000i64,
+            cash_received_cents: 5000i64,
+        })
+        assert msgm == "Solo se registra efectivo recibido en pagos en efectivo"
+        let msgmode = sale_err(NewSale {
+            product_id: 1i64,
+            quantity_centi: 100i64,
+            payment_method: "efectivo",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "otro",
+        })
+        assert msgmode == "Modalidad de venta no válida"
+        let msgcash = sale_err(NewSale {
+            product_id: 1i64,
+            quantity_centi: 0i64,
+            payment_method: "efectivo",
+            pump_id: 1i64,
+            customer_id: 0i64,
+            plate: "",
+            sale_mode: "monto",
+            amount_cents: 2000i64,
+            cash_received_cents: 200000000i64,
+        })
+        assert msgcash == "El efectivo recibido es demasiado alto"
+    }
+}
+
+test "migración agrega estación y surtidores extra a una base existente" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, tag TEXT NOT NULL, category TEXT NOT NULL, unit TEXT NOT NULL, price_cents INTEGER NOT NULL, stock_centi INTEGER NOT NULL, capacity_centi INTEGER NOT NULL, min_stock_centi INTEGER NOT NULL, tank_code TEXT NOT NULL, color TEXT NOT NULL); CREATE TABLE pumps(id INTEGER PRIMARY KEY, name TEXT NOT NULL, product_id INTEGER NOT NULL, active INTEGER NOT NULL); INSERT INTO products(id, name, tag, category, unit, price_cents, stock_centi, capacity_centi, min_stock_centi, tank_code, color) VALUES(1, 'Gasohol 90', 'G90', 'combustible', 'gal', 2230, 600000, 1000000, 150000, 'T-01', 'red'); INSERT INTO pumps(id, name, product_id, active) VALUES(1, 'Surtidor 1 · Manguera A', 1, 1)")?
+        init_schema()?
+        let pumps = list_pumps()?
+        assert pumps.len() == 3u64
+        assert pumps[0u64].id == 1i64
+        assert pumps[0u64].station == "Estación 1"
+        assert pumps[1u64].id == 6i64
+        assert pumps[1u64].station == "Estación 2"
+        assert pumps[2u64].id == 11i64
+        assert pumps[2u64].station == "Estación 3"
+    }
+}
