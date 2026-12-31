@@ -2,12 +2,15 @@
 
 MVP local de un ERP para grifo peruano. Toda la lógica de negocio, SQLite, la API HTTP y el servidor de archivos están escritos en [Blood](https://blood-lang.org). El navegador solo recibe HTML, CSS y JavaScript estáticos servidos por el mismo binario.
 
+![Punto de venta de El Grifo](docs/screenshot-pos.png)
+
 ## Cómo correr
 
 Requisitos: Blood v0.0.22 instalado (`~/.blood/bin/blood`). Dependencias ya fijadas en `package.lock` (`sql.sqlite`, `http`).
 
 ```bash
-cd grifo
+git clone https://github.com/JDiazD33/BLOODERP.git
+cd BLOODERP
 export PATH="$HOME/.blood/bin:$PATH"
 blood run
 ```
@@ -103,6 +106,12 @@ Regla de seguridad: la clave nunca va en el navegador ni en `web/`. Solo el proc
 - `assistant.blood`: asistente demo y futuro gancho Gemini.
 - `store_tests.blood`, `probe_tests.blood`: pruebas.
 - `web/`: `index.html`, `app.css`, `app.js`, `favicon.svg` y fuentes woff2.
+- `docs/`: captura del punto de venta usada en este README.
+- `LICENSE`: licencia MIT (2026 JDiazD33).
+
+## Licencia
+
+MIT. Consulta [`LICENSE`](LICENSE).
 
 ## Límites conocidos
 
