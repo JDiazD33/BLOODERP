@@ -1,6 +1,6 @@
 # El Grifo · ERP en Blood
 
-MVP local de un ERP para grifo peruano. Toda la lógica de negocio, SQLite, la API HTTP y el servidor de archivos están escritos en [Blood](https://blood-lang.org). El navegador solo recibe HTML, CSS y JavaScript estáticos servidos por el mismo binario.
+MVP local de un ERP para grifo peruano. Toda la lógica de negocio, SQLite, la API HTTP, la autenticación y el servidor de archivos están escritos en [Blood](https://blood-lang.org). El navegador solo recibe HTML, CSS y JavaScript estáticos servidos por el mismo binario.
 
 ![Punto de venta de El Grifo](docs/screenshot-pos.png)
 
@@ -15,30 +15,70 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood run
 ```
 
-Abre <http://127.0.0.1:8080>. La primera ejecución crea `grifo.db` y carga la base demo. Para reiniciar los datos demo, detén el servidor y borra `grifo.db`. Si ya tienes un `grifo.db` anterior con productos de tienda, no hace falta borrarlo: todo el backend filtra solo combustibles (`category = 'combustible'`), así que esos registros quedan ocultos y las ventas nuevas solo aceptan combustibles. Al arrancar con una base existente, el backend agrega solo las columnas nuevas de `sales` (`sale_mode`, `cash_received_cents`, `change_cents`) y de `pumps` (`station`), y completa los surtidores faltantes de las estaciones 2 y 3 sin borrar datos.
+Abre <http://127.0.0.1:8080> e inicia sesión con uno de los usuarios demo. La primera ejecución crea `grifo.db`, carga la base demo, crea los usuarios iniciales si aún no existen, crea `backups/` y guarda un respaldo inicial. En la consola se imprimen los usuarios demo cuando se crean por primera vez.
 
-## Perfiles
+Para reiniciar los datos demo, detén el servidor y borra `grifo.db` y `backups/`. Si ya tienes un `grifo.db` anterior con productos de tienda, no hace falta borrarlo: todo el backend filtra solo combustibles (`category = 'combustible'`), así que esos registros quedan ocultos y las ventas nuevas solo aceptan combustibles. Al arrancar con una base existente, el backend aplica migraciones aditivas: agrega columnas nuevas a `sales` (`sale_mode`, `cash_received_cents`, `change_cents`), `pumps` (`station`) y `shifts` (`user_id`, `cash_breakdown`), crea las tablas `users`, `sessions` y `schema_meta` con sus índices, completa los surtidores faltantes de las estaciones 2 y 3 y registra `schema_version = 3` sin borrar datos.
 
-El perfil se elige en el conmutador de la barra lateral y se guarda en `localStorage` (`grifo_role`). Por defecto entra **Operador**.
+### Configuración por entorno
 
-- **Operador**: despacho rápido en `#ventas`. Elige el combustible en tarjetas grandes, alterna entre **Monto en S/** (precio fijo, lo más común en Perú) y **Volumen**, ajusta con chips, botones +/− o teclado numérico, elige entre **Efectivo** o **Tarjeta** y registra con Enter. En efectivo anota cuánto dio el cliente y ve el vuelto al instante. El despacho del operador no pide cliente ni placa, y las etiquetas del valor, chips y vista previa cambian según el tipo de venta (soles o galones/m³). También puede ver tanques y registrar descargas en `#tanques`. El menú oculta panel, combustibles/precios, turnos, clientes y reportes.
-- **Administrador**: acceso completo a panel, ventas, tanques, combustibles y precios, turnos y caja, clientes y reportes. Su formulario de venta conserva los cinco medios de pago (Tarjeta, Efectivo, Yape, Plin, Crédito), cliente y placa opcionales. El enrutador por hash rechaza rutas fuera del perfil y redirige al inicio del perfil.
+| Variable | Default | Uso |
+| --- | --- | --- |
+| `PORT` | `8080` | Puerto HTTP. Si es inválido, usa `8080`. |
+| `HOST` | `127.0.0.1` | Dirección IPv4 de escucha. Si es inválida, usa `127.0.0.1`. |
+| `DB_PATH` | `grifo.db` | Ruta del archivo SQLite. |
+
+```bash
+PORT=8090 HOST=127.0.0.1 DB_PATH=datos/grifo.db blood run
+```
+
+## Acceso, sesiones y perfiles
+
+La autenticación es real y vive en el servidor:
+
+- El login (`POST /api/auth/login`) valida usuario y contraseña contra la tabla `users`. Las contraseñas se guardan con Argon2id (19 MiB, 2 iteraciones, sal aleatoria de 16 bytes) y nunca en texto plano.
+- Cada sesión emite un token aleatorio de 32 bytes. En SQLite solo se guarda su hash SHA-256 (`sessions.token_hash`), con vencimiento a 12 horas. `POST /api/auth/logout` invalida la sesión en el servidor.
+- El navegador guarda el token en `localStorage` (`grifo_token`) y lo envía como `Authorization: Bearer <token>`. Si el servidor responde `401`, la sesión local se limpia y vuelve la pantalla de login.
+- Los permisos se verifican en el backend por rol en cada ruta. El enrutador del frontend además oculta y rechaza rutas fuera del perfil, pero eso es solo comodidad visual: la autorización real es del servidor.
+
+Usuarios demo (se crean solo si la tabla `users` está vacía):
+
+| Usuario | Contraseña | Nombre | Rol |
+| --- | --- | --- | --- |
+| `admin` | `admin123` | Administrador | `admin` |
+| `ana` | `operador123` | Ana Torres | `operador` |
+| `luis` | `operador123` | Luis Paredes | `operador` |
+
+Cámbialos o elimínalos antes de usar el sistema con datos reales. La pantalla de login muestra estas credenciales demo como ayuda local.
+
+- **Operador**: despacho rápido en `#ventas`. Elige el combustible en tarjetas grandes, alterna entre **Monto en S/** (precio fijo, lo más común en Perú) y **Volumen**, ajusta con chips, botones +/− o teclado numérico, elige entre **Efectivo** o **Tarjeta** y registra con Enter. En efectivo anota cuánto dio el cliente y ve el vuelto al instante. El despacho del operador no pide cliente ni placa, y las etiquetas del valor, chips y vista previa cambian según el tipo de venta (soles o galones/m³). Al abrir turno, el servidor fuerza el nombre del operador autenticado. También puede ver tanques, registrar descargas y abrir/cerrar la caja desde el aviso de turno. No tiene acceso al historial de turnos, clientes, reportes, precios, respaldos ni usuarios.
+- **Administrador**: acceso completo a panel, ventas, tanques, combustibles y precios, turnos y caja, clientes y reportes. Su formulario de venta conserva los cinco medios de pago (Tarjeta, Efectivo, Yape, Plin, Crédito), cliente y placa opcionales. Puede abrir turno a nombre de cualquier operador, exportar el reporte CSV y crear respaldos.
 
 La **estación de trabajo** del operador (isla/zona dentro del grifo) se detecta automáticamente: usa `?estacion=2` (o `?estacion=Estación%202`) si viene en el enlace, si no la última guardada en `localStorage` (`grifo_station`) y, si no hay, la Estación 1. El chip **Estación** del encabezado permite cambiarla y queda guardado en ese equipo. El surtidor del combustible se asigna solo según la estación activa (y se puede cambiar en el selector).
 
-No es autenticación real: es un MVP local sin usuarios ni contraseñas.
+La barra lateral muestra una tarjeta con el usuario autenticado y un botón para cerrar sesión. El antiguo conmutador de perfil en `localStorage` (`grifo_role`) ya no se usa.
 
 ## Qué incluye
 
-- **Despacho rápido (Operador)**: tarjetas de combustible con precio y nivel, venta por monto en soles o por volumen, teclado numérico, solo Efectivo y Tarjeta como medios de pago, sin cliente ni placa, surtidor según la estación detectada, efectivo recibido con vuelto automático y vista previa que muestra el total en soles (modalidad monto) o el volumen junto al **total a pagar** destacado en soles (modalidad volumen), con el otro valor como dato secundario.
-- **Panel**: ventas del día, caja del turno (fondo, efectivo ventas, efectivo recibido, vuelto entregado, caja esperada), crédito por cobrar, volumen despachado, alertas de stock, evolución de 7 días, últimas ventas y mix de medios de pago.
-- **Ventas**: solo combustibles. Dos modalidades: por volumen (galón/m³) o por monto fijo en soles; el sistema calcula la cantidad equivalente y valida stock. En efectivo se registra el efectivo recibido (`cash_received_cents`) y el vuelto (`change_cents`); vacío equivale a pago exacto. El backend acepta Tarjeta, Efectivo, Yape, Plin o Crédito; el perfil administrador los muestra todos con cliente y placa, mientras el operador solo ve Efectivo y Tarjeta.
+- **Login y sesión**: pantalla de acceso, sesión persistente de 12 h, tarjeta de usuario con rol, cierre de sesión y manejo automático de sesiones vencidas.
+- **Despacho rápido (Operador)**: tarjetas de combustible con precio y nivel, venta por monto en soles o por volumen, teclado numérico, solo Efectivo y Tarjeta como medios de pago, sin cliente ni placa, surtidor según la estación detectada, efectivo recibido con vuelto automático y vista previa que muestra el total en soles (modalidad monto) o el volumen junto al **total a pagar** destacado en soles (modalidad volumen), con el otro valor como dato secundario. Al registrar la venta se abre un **ticket imprimible** con los datos de la operación; el botón **Imprimir ticket** usa la impresión del navegador y una hoja de estilos propia. El sonido de venta se puede activar o desactivar desde la barra lateral.
+- **Avisos operativos**: aviso de **turno abierto hace más de 8 horas** (con acceso directo a cerrar caja) y aviso de **nivel bajo** para combustibles en o bajo su stock mínimo, visible en el punto de venta.
+- **Panel**: ventas del día, caja del turno (fondo, efectivo ventas, efectivo recibido, vuelto entregado, caja esperada), crédito por cobrar, volumen despachado, alertas de stock, evolución de 7 días, últimas ventas y mix de medios de pago. Incluye botón **Respaldar** para administradores.
+- **Ventas**: solo combustibles. Dos modalidades: por volumen (galón/m³) o por monto fijo en soles; el sistema calcula la cantidad equivalente y valida stock. En efectivo se registra el efectivo recibido (`cash_received_cents`) y el vuelto (`change_cents`); vacío equivale a pago exacto. El backend acepta Tarjeta, Efectivo, Yape, Plin o Crédito; el perfil administrador los muestra todos con cliente y placa, mientras el operador solo ve Efectivo y Tarjeta y su vista ni siquiera consulta la cartera de clientes.
 - **Tanques y aforo**: nivel, capacidad y mínimo por tanque; descarga de carrotanque con control de capacidad, costo y proveedor.
 - **Combustibles y precios**: catálogo de solo combustibles con stock y cambio de precio con vista previa.
-- **Turnos y caja**: apertura con operador y fondo inicial, cierre con efectivo contado, caja esperada y faltante/sobrante; historial de turnos. La caja esperada es fondo inicial + ventas en efectivo (neto); el efectivo recibido y el vuelto entregado quedan registrados por venta para auditoría.
+- **Turnos y caja**: apertura con operador y fondo inicial, cierre con efectivo contado, caja esperada y faltante/sobrante; historial de turnos. El cierre incluye un **desglose opcional de billetes y monedas** que suma el efectivo contado y se guarda como JSON en `cash_breakdown`; el historial muestra el desglose bajo el monto contado. La caja esperada es fondo inicial + ventas en efectivo (neto); el efectivo recibido y el vuelto entregado quedan registrados por venta para auditoría.
 - **Clientes y cartera**: líneas de crédito, saldo por cobrar, registro de pagos y alertas de límite.
-- **Reportes**: últimos 7 días (corte 00:00 hora Perú) por producto, medio de pago, día y descargas recientes.
+- **Reportes**: últimos 7 días (corte 00:00 hora Perú) por producto, medio de pago, día y descargas recientes. El botón **Exportar CSV** descarga el reporte autenticado con secciones `resumen`, `por_producto`, `por_medio_pago`, `por_dia` y `descargas`.
+- **Respaldos**: copia consistente de SQLite con `VACUUM INTO` en `backups/grifo-AAAAMMDD-HHMMSS-xxxx.db`, al arrancar y bajo demanda desde el panel.
 - **Gotita**: gota asistente en modo demo que responde con datos reales de SQLite (tanques, caja, cartera, precios, resumen).
+
+## Respaldos, salud y registros
+
+- Al arrancar, el servidor crea `backups/` si no existe y guarda un respaldo inicial. El botón **Respaldar** del panel (solo admin) llama a `POST /api/admin/backup` y devuelve la ruta del archivo creado.
+- `backups/` está en `.gitignore`: los respaldos contienen copia completa de la base (incluidos usuarios y sesiones) y no deben subirse al repositorio.
+- `GET /api/health` es público y devuelve `{ "ok": true, "service": "El Grifo ERP", "version": "0.2.0", "schema_version": 3, "assistant": "demo", "auth": "bearer" }`.
+- El servidor escribe eventos en stderr con prefijos `[grifo][auth]`, `[grifo][venta]`, `[grifo][turno]`, `[grifo][respaldo]` y `[grifo][error]`. Los errores de base de datos se registran con su detalle y al cliente solo se le devuelve un mensaje genérico.
+- El cliente reintenta una vez las lecturas `GET` si falla la red y muestra un mensaje claro cuando no puede conectar con el servidor local.
 
 ## Filtros y validaciones
 
@@ -47,11 +87,14 @@ El frontend filtra mientras escribes y muestra errores en línea; el backend vue
 - **Placa**: se convierte a mayúsculas y se enmascara a `ABC-123` (3 alfanuméricos, guion, 3 alfanuméricos). Opcional en venta y cliente; si se escribe, debe estar completa.
 - **Documento**: solo dígitos, 8 (DNI) u 11 (RUC).
 - **Montos y cantidades**: solo dígitos con un separador decimal y hasta 2 decimales; máximos del backend (S/ 100,000.00 en precio/venta/descarga; S/ 1,000,000.00 en caja, crédito, efectivo recibido y pagos). En venta por monto, el efectivo recibido debe ser mayor o igual al total; si no alcanza, se muestra cuánto falta y no se envía.
+- **Desglose de caja**: cantidades enteras de hasta 4 dígitos por denominación; el frontend suma el contado y exige que coincida con el efectivo declarado si se llenó el desglose. El backend valida que `cash_breakdown` esté vacío o sea un objeto JSON entre `{` y `}` de hasta 900 caracteres.
 - **Nombres**: razón social, cliente y operador exigen entre 3 y 80/60 caracteres con al menos una letra; proveedor/guía exige mínimo 3 caracteres con letra.
+- **Login**: usuario hasta 40 caracteres y contraseña hasta 128; el usuario se normaliza a minúsculas y los espacios exteriores se recortan.
 - **Chat**: sin caracteres de control y máximo 300 caracteres.
 
 ## Datos demo
 
+- Usuarios: `admin` (Administrador), `ana` (Ana Torres, operador) y `luis` (Luis Paredes, operador).
 - Operador con turno abierto: **Ana Torres**, fondo inicial S/ 250.00.
 - 15 surtidores (mangueras) repartidos en 3 estaciones: 5 por estación (Gasohol 90, Gasohol 95, Diésel B5 S-50, GLP y GNV). Las ventas históricas usan los surtidores de la Estación 1.
 - 5 combustibles: Gasohol 90 (S/ 22.30), Gasohol 95 (S/ 23.90), Diésel B5 S-50 (S/ 26.10), GLP (S/ 7.90) y GNV (S/ 2.90).
@@ -65,32 +108,40 @@ blood test
 blood lint
 ```
 
-`store_tests.blood` cubre con SQLite en memoria: carga demo solo de combustibles, 15 surtidores en 3 estaciones, migración de una base existente (columna `station` y surtidores extra), ventas al contado y crédito, venta por monto fijo con volumen equivalente y vuelto en efectivo (incluye efectivo insuficiente, monto cero, stock insuficiente, efectivo enviado con tarjeta y modalidad inválida), totales de caja del turno (efectivo recibido y vuelto), límites y pagos, stock/surtidor inválidos, descargas y capacidad, apertura/cierre de turno, precios, reportes, respuestas del asistente y validaciones de placa, documento, operador, proveedor y rechazo de productos no combustibles. `probe_tests.blood` valida sondeos base de SQLite y los valores por defecto de JSON en `NewSale`.
+`store_tests.blood` cubre con SQLite en memoria: carga demo solo de combustibles, 15 surtidores en 3 estaciones, migración de una base existente (columna `station` y surtidores extra), ventas al contado y crédito, venta por monto fijo con volumen equivalente y vuelto en efectivo (incluye efectivo insuficiente, monto cero, stock insuficiente, efectivo enviado con tarjeta y modalidad inválida), totales de caja del turno (efectivo recibido y vuelto), límites y pagos, stock/surtidor inválidos, descargas y capacidad, apertura/cierre de turno, precios, reportes, respuestas del asistente y validaciones de placa, documento, operador, proveedor y rechazo de productos no combustibles. `auth_tests.blood` cubre login, sesión, logout, usuarios demo, matriz de permisos por rol, migración de turnos antiguos (`user_id`, `cash_breakdown`), validación del desglose, exportación CSV y la detección de turno largo (`shift_long`). `probe_tests.blood` valida sondeos base de SQLite y los valores por defecto de JSON en `NewSale`.
 
 ## API HTTP
 
-Todas las rutas devuelven JSON; los errores usan `{ "code": ..., "message": ... }`.
+Todas las rutas devuelven JSON; los errores usan `{ "code": ..., "message": ... }` (por ejemplo `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`). Salvo `GET /api/health` y `POST /api/auth/login`, todas las rutas exigen `Authorization: Bearer <token>`. Las rutas marcadas **(admin)** rechazan operadores con `403`.
 
 | Método | Ruta | Uso |
 | --- | --- | --- |
-| GET | `/api/health` | Estado del servicio y modo del asistente |
-| GET | `/api/dashboard` | Resumen operativo |
+| GET | `/api/health` | Estado público: `version`, `schema_version`, `assistant`, `auth` |
+| POST | `/api/auth/login` | Iniciar sesión `{ username, password }` → `{ token, expires_at, user }` (público) |
+| POST | `/api/auth/logout` | Cerrar la sesión actual |
+| GET | `/api/auth/me` | Usuario autenticado `{ id, username, name, role }` |
+| GET | `/api/dashboard` | Resumen operativo (incluye `shift_long`) |
 | GET | `/api/products` | Catálogo con stock |
-| POST | `/api/products/price` | Cambiar precio `{ product_id, price_cents }` |
+| POST | `/api/products/price` | **(admin)** Cambiar precio `{ product_id, price_cents }` |
 | GET | `/api/pumps` | Surtidores con `station`, nombre y producto asociado |
 | GET / POST | `/api/sales` | Listar / registrar venta (ver cuerpo abajo) |
 | GET / POST | `/api/refills` | Listar / registrar descarga |
-| GET | `/api/shifts` | Historial de turnos |
-| POST | `/api/shifts/open` | Abrir turno `{ operator, opening_cash_cents }` |
-| POST | `/api/shifts/close` | Cerrar turno `{ closing_cash_cents }` |
-| GET / POST | `/api/customers` | Listar / crear cliente |
-| POST | `/api/customers/pay` | Registrar pago `{ customer_id, amount_cents }` |
-| GET | `/api/reports` | Reporte de 7 días |
+| GET | `/api/shifts` | **(admin)** Historial de turnos con `user_id` y `cash_breakdown` |
+| POST | `/api/shifts/open` | Abrir turno `{ operator, opening_cash_cents }`; para operador el servidor fuerza `operator = user.name` |
+| POST | `/api/shifts/close` | Cerrar turno `{ closing_cash_cents, cash_breakdown? }` |
+| GET / POST | `/api/customers` | **(admin)** Listar / crear cliente |
+| POST | `/api/customers/pay` | **(admin)** Registrar pago `{ customer_id, amount_cents }` |
+| GET | `/api/reports` | **(admin)** Reporte de 7 días |
+| GET | `/api/reports/export.csv` | **(admin)** Reporte de 7 días en CSV |
 | POST | `/api/assistant` | Preguntar a Gotita `{ message }` |
+| POST | `/api/admin/backup` | **(admin)** Crear respaldo en `backups/` → `{ ok, file }` |
+| GET | `/api/users` | **(admin)** Listar usuarios `{ id, username, name, role }` |
 
 Montos en céntimos de sol (`*_cents`); cantidades en centi-unidades (`*_centi`).
 
 Cuerpo de `POST /api/sales`: `{ product_id, quantity_centi, payment_method, pump_id, customer_id, plate }` y opcionales `sale_mode` (`"volumen"` por defecto, o `"monto"`), `amount_cents` (monto fijo en soles cuando `sale_mode = "monto"`; el backend deriva `quantity_centi` y guarda `total_cents = amount_cents`) y `cash_received_cents` (solo efectivo; si es 0 se asume pago exacto). La respuesta `SaleView` incluye `sale_mode`, `cash_received_cents` y `change_cents`.
+
+`cash_breakdown` es un string JSON opcional con conteos por denominación, por ejemplo `"{\"b100\":1}"`; el historial de turnos lo devuelve tal cual.
 
 ## Asistente y Gemini (pendiente)
 
@@ -100,11 +151,13 @@ Regla de seguridad: la clave nunca va en el navegador ni en `web/`. Solo el proc
 
 ## Estructura
 
-- `main.blood`: servidor HTTP, rutas, archivos estáticos y fuente de la app.
-- `store.blood`: esquema SQLite, carga demo y operaciones de negocio.
-- `models.blood`: structs, JSON, errores de aplicación.
+- `main.blood`: servidor HTTP, rutas, autorización por rol, archivos estáticos y arranque configurable.
+- `store.blood`: esquema SQLite, migraciones, carga demo y operaciones de negocio.
+- `auth.blood`: hash Argon2id, usuarios, sesiones, login/logout y autenticación por token.
+- `ops.blood`: respaldos `VACUUM INTO`, versión de esquema y exportación CSV.
+- `models.blood`: structs, JSON, errores de aplicación y constantes de versión.
 - `assistant.blood`: asistente demo y futuro gancho Gemini.
-- `store_tests.blood`, `probe_tests.blood`: pruebas.
+- `store_tests.blood`, `auth_tests.blood`, `probe_tests.blood`: pruebas.
 - `web/`: `index.html`, `app.css`, `app.js`, `favicon.svg` y fuentes woff2.
 - `docs/`: captura del punto de venta usada en este README.
 - `LICENSE`: licencia MIT (2026 JDiazD33).
@@ -115,4 +168,4 @@ MIT. Consulta [`LICENSE`](LICENSE).
 
 ## Límites conocidos
 
-Es un MVP local de demostración: escucha solo en `127.0.0.1:8080`, no tiene autenticación ni multiusuario, y la capa TLS/cripto de Blood no está auditada. No exponer a internet ni usar con datos reales sin endurecerlo antes.
+Es un MVP local de demostración: escucha por defecto solo en `127.0.0.1:8080`, la sesión viaja por HTTP sin TLS y la capa TLS/cripto de Blood no está auditada. Los usuarios demo son públicos y no hay pantalla de gestión de usuarios ni cambio de contraseña; la lista de usuarios está disponible en `GET /api/users` y los usuarios iniciales se crean al primer arranque. Los respaldos quedan en `backups/` en el mismo equipo. No exponer a internet ni usar con datos reales sin endurecerlo antes.
