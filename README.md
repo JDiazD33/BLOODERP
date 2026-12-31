@@ -2,7 +2,7 @@
 
 MVP local de un ERP para grifo peruano. Toda la lógica de negocio, SQLite, la API HTTP, la autenticación y el servidor de archivos están escritos en [Blood](https://blood-lang.org). El navegador solo recibe HTML, CSS y JavaScript estáticos servidos por el mismo binario.
 
-![Punto de venta de El Grifo](docs/screenshot-pos.png)
+![Punto de venta de El Grifo](docs/screenshots/pos-operador.png)
 
 ## Cómo correr
 
@@ -71,6 +71,60 @@ La barra lateral muestra una tarjeta con el usuario autenticado y un botón para
 - **Reportes**: últimos 7 días (corte 00:00 hora Perú) por producto, medio de pago, día y descargas recientes. El botón **Exportar CSV** descarga el reporte autenticado con secciones `resumen`, `por_producto`, `por_medio_pago`, `por_dia` y `descargas`.
 - **Respaldos**: copia consistente de SQLite con `VACUUM INTO` en `backups/grifo-AAAAMMDD-HHMMSS-xxxx.db`, al arrancar y bajo demanda desde el panel.
 - **Gotita**: gota asistente en modo demo que responde con datos reales de SQLite (tanques, caja, cartera, precios, resumen).
+
+## Galería de capturas
+
+Capturas reales de la interfaz en 800×600 CSS (1600×1200 px) con los datos demo. Están en [`docs/screenshots/`](docs/screenshots/).
+
+### Acceso y despacho (operador)
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/login.png" alt="Login de El Grifo" width="100%"><br><sub><b>Login y sesión</b> — acceso por usuario, credenciales demo y sesión bearer de 12 h.</sub></td>
+    <td width="50%"><img src="docs/screenshots/pos-operador.png" alt="Punto de venta del operador" width="100%"><br><sub><b>Despacho rápido</b> — estación detectada, turno abierto, avisos de turno largo y stock bajo.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/pos-combustibles.png" alt="Tarjetas de combustibles" width="100%"><br><sub><b>Combustibles</b> — precio, nivel y stock por producto; GLP marcado en nivel bajo.</sub></td>
+    <td><img src="docs/screenshots/pos-venta.png" alt="Venta por monto" width="100%"><br><sub><b>Nueva venta</b> — modalidad monto o volumen, teclado numérico, chips y surtidor.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/pos-vuelto.png" alt="Efectivo recibido y vuelto" width="100%"><br><sub><b>Efectivo y vuelto</b> — solo Efectivo/Tarjeta para operador, efectivo recibido y vuelto automático.</sub></td>
+    <td><img src="docs/screenshots/ticket.png" alt="Ticket imprimible" width="100%"><br><sub><b>Ticket imprimible</b> — comprobante con producto, surtidor, estación, operador, pago, efectivo y vuelto.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/cierre-caja.png" alt="Cierre de caja con desglose" width="100%"><br><sub><b>Cierre de caja</b> — desglose de billetes y monedas, diferencia y confirmación.</sub></td>
+    <td><img src="docs/screenshots/gotita.png" alt="Asistente Gotita" width="100%"><br><sub><b>Gotita</b> — asistente demo local que responde con datos reales del grifo.</sub></td>
+  </tr>
+</table>
+
+### Administración
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/menu-admin.png" alt="Menú de administración" width="100%"><br><sub><b>Navegación admin</b> — tarjeta del usuario autenticado, secciones por rol y estado del turno.</sub></td>
+    <td width="50%"><img src="docs/screenshots/panel.png" alt="Panel de administración" width="100%"><br><sub><b>Panel</b> — ventas del día, caja del turno, cartera, volumen y acceso a respaldo.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/panel-ventas.png" alt="Ventas de los últimos 7 días" width="100%"><br><sub><b>Panel en detalle</b> — ventas de los últimos 7 días y últimas ventas con medio de pago.</sub></td>
+    <td><img src="docs/screenshots/ventas-admin.png" alt="Venta para administrador" width="100%"><br><sub><b>Venta admin</b> — cinco medios de pago (Yape, Plin y Crédito incluidos), cliente y placa.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/tanques.png" alt="Tanques y aforo" width="100%"><br><sub><b>Tanques y aforo</b> — nivel, capacidad, mínimo y descargas por tanque.</sub></td>
+    <td><img src="docs/screenshots/productos.png" alt="Combustibles y precios" width="100%"><br><sub><b>Combustibles y precios</b> — catálogo de solo combustibles, stock y cambio de precio.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/turnos.png" alt="Turnos y caja" width="100%"><br><sub><b>Turnos y caja</b> — turno en curso, fondo, ventas en efectivo, efectivo recibido, vuelto y caja esperada.</sub></td>
+    <td><img src="docs/screenshots/turnos-historial.png" alt="Historial de turnos con desglose" width="100%"><br><sub><b>Historial de turnos</b> — turnos cerrados con desglose de billetes bajo el monto contado.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/clientes.png" alt="Clientes y cartera" width="100%"><br><sub><b>Clientes y cartera</b> — cartera por cobrar, línea otorgada, crédito disponible y uso.</sub></td>
+    <td><img src="docs/screenshots/clientes-cartera.png" alt="Cartera de clientes" width="100%"><br><sub><b>Cartera de clientes</b> — deuda, límite, disponible y registro de pagos por cliente.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/reportes.png" alt="Reportes del grifo" width="100%"><br><sub><b>Reportes</b> — KPIs de 7 días, exportación CSV y acceso a Gotita.</sub></td>
+    <td><img src="docs/screenshots/reportes-detalle.png" alt="Reportes por producto y medio de pago" width="100%"><br><sub><b>Reportes en detalle</b> — participación por producto y medios de pago.</sub></td>
+  </tr>
+</table>
 
 ## Respaldos, salud y registros
 
@@ -159,7 +213,7 @@ Regla de seguridad: la clave nunca va en el navegador ni en `web/`. Solo el proc
 - `assistant.blood`: asistente demo y futuro gancho Gemini.
 - `store_tests.blood`, `auth_tests.blood`, `probe_tests.blood`: pruebas.
 - `web/`: `index.html`, `app.css`, `app.js`, `favicon.svg` y fuentes woff2.
-- `docs/`: captura del punto de venta usada en este README.
+- `docs/screenshots/`: capturas de todas las pantallas principales usadas en este README.
 - `LICENSE`: licencia MIT (2026 JDiazD33).
 
 ## Licencia
