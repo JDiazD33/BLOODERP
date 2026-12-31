@@ -11,8 +11,38 @@
   <link rel="preload" href="/fonts/openmono-regular-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/app.css">
 </head>
-<body>
+<body class="is-locked">
   <a class="skip" href="#view">Saltar al contenido</a>
+  <section class="login" id="login" aria-label="Inicio de sesión">
+    <div class="login-card">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 1024 1024"><path d="M 494.75 307.37 A 20.0 20.0 0 0 1 529.25 307.37 L 648.24 509.99 A 158.0 158.0 0 1 1 375.76 509.99 Z" fill="currentColor"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">EL GRIFO</span>
+          <span class="brand-sub">ERP · BLOOD</span>
+        </span>
+      </div>
+      <p class="overline">Acceso al sistema</p>
+      <h1>Entra a tu <em>turno</em></h1>
+      <p class="login-desc">Cada venta y cada cierre de caja quedan firmados con tu usuario.</p>
+      <form data-form="login" id="loginForm" autocomplete="on" novalidate>
+        <div class="field">
+          <label class="lbl" for="loginUser">Usuario</label>
+          <input class="input" id="loginUser" name="username" type="text" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="admin, ana o luis" required>
+        </div>
+        <div class="field">
+          <label class="lbl" for="loginPass">Contraseña</label>
+          <input class="input" id="loginPass" name="password" type="password" maxlength="128" autocomplete="current-password" placeholder="••••••••" required>
+        </div>
+        <p class="login-error" id="loginError" role="alert" hidden></p>
+        <button class="btn btn-primary btn-block" id="loginSubmit" type="submit">Entrar</button>
+      </form>
+      <p class="login-hint">Demo local: <code>admin / admin123</code> · <code>ana / operador123</code></p>
+      <p class="login-note">Sesión local de 12 h · datos en <code>grifo.db</code></p>
+    </div>
+  </section>
   <div class="app">
     <aside class="sidebar" id="sidebar" aria-label="Navegación principal">
       <a class="brand" id="brandLink" href="#ventas" aria-label="El Grifo, ir al inicio">
@@ -25,14 +55,14 @@
         </span>
       </a>
 
-      <div class="role-switch" role="group" aria-label="Perfil de usuario">
-        <button class="role-btn" type="button" data-action="role" data-role="operador" aria-pressed="true">
-          <span>Operador</span>
-          <small>Despacho rápido</small>
-        </button>
-        <button class="role-btn" type="button" data-action="role" data-role="admin" aria-pressed="false">
-          <span>Admin</span>
-          <small>Gestión</small>
+      <div class="user-card" id="userCard">
+        <span class="user-avatar" id="userAvatar" aria-hidden="true">G</span>
+        <div class="user-meta">
+          <strong id="userName">Invitado</strong>
+          <span id="userRole">Sin sesión</span>
+        </div>
+        <button class="icon-btn user-out" type="button" data-action="logout" aria-label="Cerrar sesión" title="Cerrar sesión">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
         </button>
       </div>
 
@@ -73,6 +103,7 @@
           <span class="side-assist-dot" aria-hidden="true"></span>
           <span>Preguntar a Gotita</span>
         </button>
+        <button class="side-sound" type="button" data-action="toggle-sound" id="soundToggle" aria-pressed="true">Sonido de venta: sí</button>
         <p class="side-note">Datos locales en <code>grifo.db</code></p>
       </div>
     </aside>

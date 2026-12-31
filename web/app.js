@@ -82,6 +82,9 @@
     chat(v) {
       return String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
     },
+    count(v) {
+      return String(v ?? '').replace(/\D/g, '').slice(0, 4);
+    },
   };
   function applyFilter(input) {
     if (!(input instanceof HTMLInputElement)) return;
@@ -115,12 +118,12 @@
     operador: { label: 'Operador', home: 'ventas', routes: ['ventas', 'tanques'] },
     admin: { label: 'Administrador', home: 'panel', routes: ['panel', 'ventas', 'tanques', 'productos', 'turnos', 'clientes', 'reportes'] },
   };
-  const loadRole = () => {
-    try {
-      const saved = localStorage.getItem('grifo_role');
-      return ROLES[saved] ? saved : 'operador';
-    } catch { return 'operador'; }
-  };
+  const TOKEN_KEY = 'grifo_token';
+  const SOUND_KEY = 'grifo_sound';
+  const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } };
+  const setToken = (token) => { try { if (token) localStorage.setItem(TOKEN_KEY, token); else localStorage.removeItem(TOKEN_KEY); } catch { /* noop */ } };
+  const soundEnabled = () => { try { return localStorage.getItem(SOUND_KEY) !== 'off'; } catch { return true; } };
+  const saveSound = (on) => { try { localStorage.setItem(SOUND_KEY, on ? 'on' : 'off'); } catch { /* noop */ } };
 
   const ICONS = {
     drop: { vb: '0 0 200 220', fill: true, body: '<path d="M100 10 C 132 62 168 110 168 150 A 68 68 0 1 1 32 150 C 32 110 68 62 100 10 Z" fill="currentColor"/>' },
@@ -157,7 +160,8 @@
   /* ---------- state ---------- */
   const STATION_KEY = 'grifo_station';
   const state = {
-    role: loadRole(),
+    role: 'operador',
+    user: null,
     station: '',
     route: null,
     dashboard: null,
@@ -175,23 +179,39 @@
 
   /* ---------- api ---------- */
   async function api(path, opts = {}) {
+    const token = getToken();
     const init = { method: opts.method || 'GET', headers: { Accept: 'application/json' } };
+    if (token) init.headers.Authorization = `Bearer ${token}`;
     if (opts.body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(opts.body);
     }
-    let res;
-    try {
-      res = await fetch(path, init);
-    } catch {
-      throw new Error('No se pudo conectar con el servidor local');
+    const tries = (init.method === 'GET' && opts.retry !== false) ? 2 : 1;
+    let res = null;
+    let netErr = null;
+    for (let i = 0; i < tries; i += 1) {
+      try {
+        res = await fetch(path, init);
+        netErr = null;
+        break;
+      } catch {
+        netErr = new Error('No se pudo conectar con el servidor local. Revisa que Blood esté encendido.');
+        if (i + 1 < tries) await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
+    if (!res) {
+      if (netErr) netErr.network = true;
+      throw netErr || new Error('No se pudo conectar con el servidor local');
     }
     let data = null;
     const text = await res.text();
     if (text) { try { data = JSON.parse(text); } catch { data = null; } }
     if (!res.ok) {
       const msg = (data && (data.message || (data.error && data.error.message) || data.detail)) || `Error ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      if (res.status === 401 && path !== '/api/auth/login') handleUnauthorized();
+      throw err;
     }
     return data;
   }
@@ -219,11 +239,16 @@
   function closeModal() {
     const root = $('#modal-root');
     if (!root) return;
+    const hadModal = root.children.length > 0;
     root.innerHTML = '';
+    let restored = false;
     if (lastFocus && typeof lastFocus.focus === 'function' && document.contains(lastFocus)) {
-      try { lastFocus.focus({ preventScroll: true }); } catch { /* noop */ }
+      try { lastFocus.focus({ preventScroll: true }); restored = document.activeElement === lastFocus; } catch { /* noop */ }
     }
     lastFocus = null;
+    const active = document.activeElement;
+    const lostFocus = !active || active === document.body || !restored;
+    if (hadModal && lostFocus && !document.body.classList.contains('is-locked') && state.route === 'ventas' && document.getElementById('saleValue')) refocusSaleEl('saleValue');
   }
   const modalShell = (title, sub, body) => `
     <header class="modal-head">
@@ -232,6 +257,111 @@
     </header>
     ${sub ? `<p class="modal-sub">${sub}</p>` : ''}
     ${body}`;
+
+  /* ---------- ticket, sonido y exportación ---------- */
+  let audioCtx = null;
+  function playSaleSound() {
+    if (!soundEnabled()) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      audioCtx = audioCtx || new Ctx();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      [880, 1318.5].forEach((freq, i) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const t0 = now + i * 0.09;
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.exponentialRampToValueAtTime(0.07, t0 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.2);
+      });
+    } catch { /* audio opcional */ }
+  }
+  function toggleSound() {
+    const next = !soundEnabled();
+    saveSound(next);
+    updateSoundToggle();
+    toast(next ? 'Sonido de venta activado' : 'Sonido de venta desactivado');
+    if (next) playSaleSound();
+  }
+  function ticketHTML(sale) {
+    const isCash = sale.payment_method === 'efectivo';
+    const who = state.user ? state.user.name : '';
+    const station = state.station ? `<div class="ticket-line ticket-sub"><span>Estación</span><span>${esc(state.station)}</span></div>` : '';
+    const pump = sale.pump_name ? `<div class="ticket-line ticket-sub"><span>Surtidor</span><span>${esc(sale.pump_name)}</span></div>` : '';
+    const customer = sale.customer_name
+      ? `<div class="ticket-line ticket-sub"><span>Cliente</span><span>${esc(oneLine(sale.customer_name, 28))}${sale.plate ? ` · ${esc(sale.plate)}` : ''}</span></div>`
+      : (sale.plate ? `<div class="ticket-line ticket-sub"><span>Placa</span><span>${esc(sale.plate)}</span></div>` : '');
+    const cash = isCash && sale.cash_received_cents > 0
+      ? `<div class="ticket-line ticket-sub"><span>Efectivo recibido</span><span>${money(sale.cash_received_cents)}</span></div><div class="ticket-line ticket-sub"><span>Vuelto</span><span>${money(sale.change_cents)}</span></div>`
+      : '';
+    return `<div class="ticket-sheet" id="ticketSheet">
+      <div class="ticket-brand"><strong>EL GRIFO</strong><span>Estación de servicio · comprobante de venta</span></div>
+      <div class="ticket-meta"><span>VENTA #${sale.id}</span><span>${esc(fmtDT(sale.created_at))}</span></div>
+      <div class="ticket-lines">
+        <div class="ticket-line"><span>${esc(sale.product_name)} (${esc(sale.product_tag)})</span></div>
+        <div class="ticket-line"><span>${qty(sale.quantity_centi, sale.unit)} × ${money(sale.unit_price_cents)}</span><b>${money(sale.total_cents)}</b></div>
+        <div class="ticket-line ticket-sub"><span>Pago</span><span>${esc(payLabel(sale.payment_method))}</span></div>
+        ${cash}
+        ${pump}${station}${customer}
+        ${who ? `<div class="ticket-line ticket-sub"><span>Atendido por</span><span>${esc(oneLine(who, 26))}</span></div>` : ''}
+      </div>
+      <div class="ticket-total"><span>TOTAL</span><strong>${money(sale.total_cents)}</strong></div>
+      <p class="ticket-thanks">¡Gracias por su compra!</p>
+    </div>`;
+  }
+  function openTicketModal(sale) {
+    openModal(modalShell('Venta registrada', `Recibo #${sale.id} · ${money(sale.total_cents)}`, `
+      <div class="ticket-success" aria-hidden="true"><span><svg viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span></div>
+      ${ticketHTML(sale)}
+      <div class="modal-actions ticket-actions">
+        <button class="btn btn-ghost" type="button" data-action="close-modal">Nueva venta</button>
+        <button class="btn btn-primary" type="button" data-action="print-ticket">${icon('receipt')}Imprimir ticket</button>
+      </div>
+    `));
+    const modal = $('#modal-root .modal');
+    if (modal) modal.classList.add('modal-ticket');
+    playSaleSound();
+  }
+  async function downloadReportCsv() {
+    const token = getToken();
+    try {
+      const res = await fetch('/api/reports/export.csv', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (res.status === 401) { handleUnauthorized(); return; }
+      if (!res.ok) {
+        let msg = `Error ${res.status}`;
+        try { const j = await res.json(); msg = j.message || msg; } catch { /* noop */ }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'reporte-grifo.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast('Reporte CSV descargado');
+    } catch (err) {
+      toast(err.message || 'No se pudo exportar el reporte', 'error');
+    }
+  }
+  async function runBackup() {
+    try {
+      const res = await api('/api/admin/backup', { method: 'POST' });
+      toast(`Respaldo creado: ${res.file}`);
+    } catch (err) {
+      toast(err.message || 'No se pudo crear el respaldo', 'error');
+    }
+  }
 
   /* ---------- shell ---------- */
   function updateClock() {
@@ -270,31 +400,103 @@
       renderShellShift();
     } catch { /* shell stays as-is */ }
   }
+  function updateSoundToggle() {
+    const b = $('#soundToggle');
+    if (!b) return;
+    const on = soundEnabled();
+    b.setAttribute('aria-pressed', String(on));
+    b.textContent = on ? 'Sonido de venta: sí' : 'Sonido de venta: no';
+  }
   function applyRole() {
-    const role = state.role;
+    const role = ROLES[state.role] ? state.role : 'operador';
+    state.role = role;
     const conf = ROLES[role];
+    const user = state.user;
     document.body.dataset.role = role;
     $$('.nav-item').forEach((a) => { a.hidden = !conf.routes.includes(a.dataset.nav); });
-    $$('.role-btn').forEach((b) => { b.setAttribute('aria-pressed', String(b.dataset.role === role)); });
+    const card = $('#userCard');
+    if (card) card.hidden = !user;
+    if (user) {
+      const name = user.name || user.username || 'Usuario';
+      const av = $('#userAvatar'); if (av) av.textContent = (name.trim().charAt(0) || 'G').toUpperCase();
+      const nm = $('#userName'); if (nm) nm.textContent = oneLine(name, 22);
+      const rl = $('#userRole'); if (rl) rl.textContent = `${conf.label} · @${user.username}`;
+    }
     const brand = $('#brandLink');
     if (brand) brand.setAttribute('href', '#' + conf.home);
     const ventasLabel = $('[data-nav-label="ventas"]');
     if (ventasLabel) ventasLabel.textContent = role === 'operador' ? 'Despacho' : 'Ventas';
     document.title = role === 'operador' ? 'El Grifo · Despacho rápido' : 'El Grifo · ERP en Blood';
+    updateSoundToggle();
   }
-  function setRole(role) {
-    if (!ROLES[role] || state.role === role) return;
-    state.role = role;
-    try { localStorage.setItem('grifo_role', role); } catch { /* noop */ }
-    applyRole();
+  function showLogin(message = '') {
+    state.user = null;
+    state.role = 'operador';
+    state.route = null;
+    state.shifts = [];
+    state.customers = [];
+    setToken('');
     closeModal();
-    toast(role === 'operador' ? 'Perfil operador activo · despacho rápido' : 'Perfil administrador activo');
-    const home = ROLES[role].home;
-    if (!ROLES[role].routes.includes(state.route)) {
-      if (location.hash === '#' + home) renderRoute(); else location.hash = '#' + home;
-    } else {
-      renderRoute();
+    closeSidebar();
+    toggleChat(false);
+    const loginEl = $('#login');
+    if (loginEl) loginEl.hidden = false;
+    document.body.classList.add('is-locked');
+    const card = $('#userCard'); if (card) card.hidden = true;
+    setView('');
+    const err = $('#loginError');
+    if (err) { err.hidden = !message; err.textContent = message || ''; }
+    const form = $('#loginForm');
+    if (form) form.reset();
+    const userInput = $('#loginUser');
+    if (userInput) setTimeout(() => { try { userInput.focus({ preventScroll: true }); } catch { /* noop */ } }, 40);
+  }
+  function handleUnauthorized() {
+    if (!state.user) return;
+    showLogin('Tu sesión expiró o no es válida. Ingresa de nuevo.');
+  }
+  async function enterApp(user) {
+    state.user = user;
+    state.role = user.role === 'admin' ? 'admin' : 'operador';
+    const loginEl = $('#login');
+    if (loginEl) loginEl.hidden = true;
+    document.body.classList.remove('is-locked');
+    applyRole();
+    await refreshShell();
+    await renderRoute();
+  }
+  async function submitLogin(form) {
+    const fd = new FormData(form);
+    const username = String(fd.get('username') || '').trim();
+    const password = String(fd.get('password') || '');
+    const errBox = $('#loginError');
+    const btn = $('#loginSubmit');
+    const showErr = (msg) => { if (errBox) { errBox.hidden = false; errBox.textContent = msg; } };
+    if (!username || !password) {
+      showErr('Escribe tu usuario y contraseña.');
+      const empty = username ? $('#loginPass') : $('#loginUser');
+      if (empty) empty.focus();
+      return;
     }
+    if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Ingresando…'; }
+    try {
+      const res = await api('/api/auth/login', { method: 'POST', body: { username, password }, retry: false });
+      setToken(res.token);
+      await enterApp(res.user);
+      toast(`Bienvenido, ${res.user.name}`);
+    } catch (err) {
+      setToken('');
+      showErr(err && err.message ? err.message : 'No se pudo iniciar sesión');
+      const pass = $('#loginPass');
+      if (pass) { pass.value = ''; pass.focus(); }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Entrar'; }
+    }
+  }
+  async function doLogout() {
+    try { await api('/api/auth/logout', { method: 'POST', retry: false }); } catch { /* la sesión local se limpia igual */ }
+    showLogin();
   }
   function setActiveNav(route) {
     $$('.nav-item').forEach((a) => {
@@ -312,6 +514,7 @@
   /* ---------- router ---------- */
   const RENDERERS = {};
   async function renderRoute() {
+    if (!state.user) return;
     const conf = ROLES[state.role];
     const raw = (location.hash || ('#' + conf.home)).replace(/^#\/?/, '').split('?')[0] || conf.home;
     let route = ROUTES[raw] ? raw : conf.home;
@@ -333,6 +536,7 @@
       await RENDERERS[route](token);
     } catch (err) {
       if (token !== state.renderToken) return;
+      if (!state.user || (err && err.status === 401)) return;
       setView(`<div class="page-head"><div><p class="overline">Algo salió mal</p><h1>Sin conexión</h1><p class="page-desc">${esc(err.message || String(err))}</p></div><div class="page-actions"><button class="btn btn-primary" type="button" data-action="reload">Reintentar</button></div></div>`);
     }
   }
@@ -474,11 +678,13 @@
           <p class="page-desc">${esc(dateLong())}. ${shiftDesc}</p>
         </div>
         <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="backup-db">${icon('download')}Respaldar</button>
           <button class="btn btn-ghost" type="button" data-action="toggle-chat">${icon('drop')}Preguntar a Gotita</button>
           <button class="btn btn-primary" type="button" data-action="go" data-route="ventas">${icon('plus')}Nueva venta</button>
         </div>
       </div>
       ${!d.shift_open ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>No hay turno abierto.</strong> Abre la caja para registrar ventas.</span><button class="btn btn-sm btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button></div>` : ''}
+      ${longShiftNoticeHTML(d)}
       ${alerts.length ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>${alerts.length} producto${alerts.length === 1 ? '' : 's'} en nivel crítico:</strong> ${alerts.map((a) => esc(a.name)).join(', ')}.</span><button class="btn btn-sm btn-ghost" type="button" data-action="go" data-route="tanques">Revisar tanques</button></div>` : ''}
       <div class="kpis">
         ${kpiHTML({ tone: 'red', tag: 'Ventas de hoy', ico: 'receipt', value: money(d.today_sales_cents), sub: `<b>${d.today_tx}</b> ticket${d.today_tx === 1 ? '' : 's'} · prom. <b>${money(avgTicket)}</b>` }, 1)}
@@ -935,7 +1141,7 @@
       state.sale = { product_id: product.id, mode, amount: defaultAmountFor(), quantity: defaultQtyFor(), qty_fresh: true, payment_method: 'efectivo', cash_received: '', pump_id: pumpId, customer_id: 0, plate: '' };
       await renderRoute();
       refreshShell();
-      refocusSaleEl('saleValue');
+      openTicketModal(sale);
     } catch (err) {
       toast(err.message || 'No se pudo registrar la venta', 'error');
       if (btn) { btn.disabled = false; btn.innerHTML = `${icon('check')}Registrar venta`; }
@@ -954,6 +1160,18 @@
       <span class="bar ${toneOf(p.color)}${low ? ' is-low' : ''}" aria-hidden="true"><i style="--w:${pct}%"></i></span>
       <span class="fuel-tile-stock"><span>${low ? 'Nivel bajo' : `Nivel ${pct}%`}</span><span>${qtyShort(p.stock_centi, p.unit)}</span></span>
     </button>`;
+  }
+  function lowStockProducts() {
+    return state.products.filter((p) => p.min_stock_centi > 0 && p.stock_centi <= p.min_stock_centi);
+  }
+  function lowStockNoticeHTML() {
+    const low = lowStockProducts();
+    if (!low.length) return '';
+    return `<div class="notice notice-red reveal" style="--i:1"><span><strong>Nivel bajo:</strong> ${low.map((p) => `${esc(p.name)} (${Math.round(levelOf(p))}%)`).join(', ')}. Avisa al administrador para programar una descarga.</span></div>`;
+  }
+  function longShiftNoticeHTML(d) {
+    if (!d || !d.shift_open || !d.shift_long) return '';
+    return `<div class="notice reveal" style="--i:1"><span><strong>Turno abierto hace más de 8 horas.</strong> Revisa la caja y considera cerrar el turno.</span><button class="btn btn-sm btn-ghost" type="button" data-action="close-shift-modal">Cerrar caja</button></div>`;
   }
   function stationPickerHTML() {
     const names = stationNames();
@@ -982,6 +1200,8 @@
         </div>
       </div>
       ${!d.shift_open ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>No hay turno abierto.</strong> Abre la caja para poder vender.</span><button class="btn btn-sm btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button></div>` : ''}
+      ${longShiftNoticeHTML(d)}
+      ${lowStockNoticeHTML()}
       <div class="pos-grid">
         <div class="stack">
           <section class="pos-fuels reveal" style="--i:1" role="group" aria-label="Elige combustible">
@@ -1024,6 +1244,8 @@
         </div>
       </div>
       ${!d.shift_open ? `<div class="notice notice-red reveal" style="--i:1"><span><strong>No hay turno abierto.</strong> Abre la caja para poder registrar ventas.</span><button class="btn btn-sm btn-primary" type="button" data-action="open-shift-modal">Abrir turno</button></div>` : ''}
+      ${longShiftNoticeHTML(d)}
+      ${lowStockNoticeHTML()}
       <div class="sale-grid">
         <section class="panel reveal" style="--i:1">
           <div class="panel-head"><h2>Nueva venta</h2><span class="hint">${d.shift_open ? `Turno #${d.shift_id} · ${esc(oneLine(d.shift_operator, 18))}` : 'Caja cerrada'}</span></div>
@@ -1043,9 +1265,9 @@
     updateSalePreview();
   }
   RENDERERS.ventas = async (token) => {
-    const [products, pumps, customers, sales, d] = await Promise.all([
-      api('/api/products'), api('/api/pumps'), api('/api/customers'), api('/api/sales'), api('/api/dashboard'),
-    ]);
+    const calls = [api('/api/products'), api('/api/pumps'), api('/api/sales'), api('/api/dashboard')];
+    if (state.role === 'admin') calls.push(api('/api/customers'));
+    const [products, pumps, sales, d, customers = []] = await Promise.all(calls);
     if (token !== state.renderToken) return;
     state.products = products; state.pumps = pumps; state.customers = customers; state.sales = sales; state.dashboard = d;
     ensureStation();
@@ -1328,6 +1550,18 @@
   }
 
   /* ---------- view: turnos ---------- */
+  const DENOMS = [
+    ['b200', 20000, 'S/ 200'], ['b100', 10000, 'S/ 100'], ['b50', 5000, 'S/ 50'], ['b20', 2000, 'S/ 20'], ['b10', 1000, 'S/ 10'],
+    ['m5', 500, 'S/ 5'], ['m2', 200, 'S/ 2'], ['m1', 100, 'S/ 1'], ['c050', 50, 'S/ 0.50'], ['c020', 20, 'S/ 0.20'], ['c010', 10, 'S/ 0.10'],
+  ];
+  const DENOM_LABEL = Object.fromEntries(DENOMS.map(([k, , l]) => [k, l]));
+  function formatBreakdown(raw) {
+    if (!raw) return '';
+    try {
+      const obj = JSON.parse(raw);
+      return Object.keys(obj).filter((k) => obj[k] > 0 && DENOM_LABEL[k]).map((k) => `${obj[k]}×${DENOM_LABEL[k]}`).join(' · ');
+    } catch { return ''; }
+  }
   RENDERERS.turnos = async (token) => {
     const [shifts, d] = await Promise.all([api('/api/shifts'), api('/api/dashboard')]);
     if (token !== state.renderToken) return;
@@ -1372,6 +1606,7 @@
             : `<button class="btn btn-primary" type="button" data-action="open-shift-modal">${icon('plus')}Abrir turno</button>`}
         </div>
       </div>
+      ${longShiftNoticeHTML(d)}
       ${current}
       <section class="panel reveal" style="--i:2;margin-top:16px">
         <div class="panel-head"><h2>Historial de turnos</h2><span class="hint">${shifts.length} turno${shifts.length === 1 ? '' : 's'}</span></div>
@@ -1388,7 +1623,7 @@
               <td class="num">${money(s.opening_cash_cents)}</td>
               <td class="num">${money(s.total_sales_cents)}<span class="cell-sub">${s.sales_count} ventas</span></td>
               <td class="num">${open ? '—' : money(s.expected_cash_cents)}</td>
-              <td class="num">${open ? '—' : money(s.closing_cash_cents)}</td>
+              <td class="num">${open ? '—' : `${money(s.closing_cash_cents)}${formatBreakdown(s.cash_breakdown) ? `<span class="cell-sub">${esc(formatBreakdown(s.cash_breakdown))}</span>` : ''}`}</td>
               <td class="num ${open ? 'muted' : diffCls}">${open ? '—' : `<strong>${signedMoney(s.difference_cents)}</strong>`}</td>
               <td>${open ? '<span class="badge badge-open">Abierto</span>' : '<span class="badge badge-closed">Cerrado</span>'}</td>
             </tr>`;
@@ -1398,12 +1633,19 @@
     `);
   };
   function openShiftModal() {
-    const suggested = (state.shifts[0] && state.shifts[0].operator) || '';
-    openModal(modalShell('Abrir turno', 'Define quién atiende la caja y con cuánto efectivo arranca.', `
+    const isOperator = state.role === 'operador';
+    const ownName = state.user && state.user.name ? state.user.name : '';
+    const suggested = isOperator
+      ? ownName
+      : ((state.dashboard && state.dashboard.shift_operator) || (state.shifts[0] && state.shifts[0].operator) || '');
+    const sub = isOperator
+      ? 'Tu usuario abre la caja. Define con cuánto efectivo arranca el turno.'
+      : 'Define quién atiende la caja y con cuánto efectivo arranca.';
+    openModal(modalShell('Abrir turno', sub, `
       <form data-form="open-shift" id="openShiftForm" autocomplete="off" novalidate>
         <div class="field">
           <label class="lbl" for="openOperator">Operador</label>
-          <input class="input" id="openOperator" name="operator" type="text" maxlength="60" data-filter="name" value="${esc(suggested)}" placeholder="Ej. Ana Torres" autocomplete="off">
+          <input class="input" id="openOperator" name="operator" type="text" maxlength="60" data-filter="name" value="${esc(suggested)}" placeholder="Ej. Ana Torres" autocomplete="off"${isOperator ? ' readonly aria-readonly="true"' : ''}>
         </div>
         <div class="field">
           <label class="lbl" for="openCash">Fondo inicial de caja (S/)</label>
@@ -1420,6 +1662,10 @@
       </form>
     `));
     updateOpenShiftPreview();
+    if (isOperator) {
+      const cashInput = $('#openCash');
+      if (cashInput) setTimeout(() => { try { cashInput.focus({ preventScroll: true }); cashInput.select(); } catch { /* noop */ } }, 40);
+    }
   }
   function updateOpenShiftPreview() {
     const form = $('#openShiftForm');
@@ -1467,6 +1713,7 @@
       toast(`Turno #${shift.id} abierto para ${shift.operator}`);
       closeModal();
       await renderRoute();
+      if (state.user && state.route === 'ventas') refocusSaleEl('saleValue');
     } catch (err) {
       toast(err.message || 'No se pudo abrir el turno', 'error');
       updateOpenShiftPreview();
@@ -1488,6 +1735,12 @@
           <label class="lbl" for="closeCash">Efectivo contado en caja (S/)</label>
           <div class="input-affix"><span>S/</span><input class="input" id="closeCash" name="closing_cash" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${(d.shift_expected_cash_cents / 100).toFixed(2)}" autocomplete="off"></div>
         </div>
+        <div class="field">
+          <span class="lbl">Desglose de billetes y monedas <span class="opt">· opcional, suma el contado</span></span>
+          <div class="denom-grid">
+            ${DENOMS.map(([key, cents, label]) => `<label class="denom"><span>${label}</span><input class="input" type="text" inputmode="numeric" maxlength="4" data-filter="count" data-denom="${key}" data-cents="${cents}" placeholder="0" autocomplete="off" aria-label="Cantidad de ${label}"></label>`).join('')}
+          </div>
+        </div>
         <div class="preview" id="closeShiftPreview" aria-live="polite">
           <div class="preview-main" id="closeShiftPreviewMain">Diferencia S/ 0.00</div>
           <div class="preview-sub" id="closeShiftPreviewSub">Caja cuadrada.</div>
@@ -1499,6 +1752,33 @@
       </form>
     `));
     updateCloseShiftPreview();
+  }
+  function onCloseShiftInput(target) {
+    if (target instanceof HTMLInputElement && target.dataset.denom) recalcCloseBreakdown();
+    else updateCloseShiftPreview();
+  }
+  function recalcCloseBreakdown() {
+    const form = $('#closeShiftForm');
+    if (!form) return;
+    let total = 0;
+    let any = false;
+    $$('[data-denom]', form).forEach((inp) => {
+      const n = Number(String(inp.value || '').replace(/\D/g, '')) || 0;
+      if (n > 0) { any = true; total += n * Number(inp.dataset.cents || 0); }
+    });
+    const closeInput = $('#closeCash', form);
+    if (any && closeInput) closeInput.value = (total / 100).toFixed(2);
+    updateCloseShiftPreview();
+  }
+  function collectBreakdown() {
+    const out = {};
+    let total = 0;
+    let any = false;
+    $$('#closeShiftForm [data-denom]').forEach((inp) => {
+      const n = Math.max(0, Math.min(9999, Number(String(inp.value || '').replace(/\D/g, '')) || 0));
+      if (n > 0) { out[inp.dataset.denom] = n; any = true; total += n * Number(inp.dataset.cents || 0); }
+    });
+    return { json: any ? JSON.stringify(out) : '', total, any, count: Object.keys(out).length };
   }
   function updateCloseShiftPreview() {
     const d = state.dashboard;
@@ -1537,16 +1817,19 @@
     const closing = parseMoney(fd.get('closing_cash'));
     if (!Number.isFinite(closing) || closing < 0) throw new Error('El efectivo contado no puede ser negativo');
     if (closing > MAX_CASH_CENTS) throw new Error('El efectivo contado es demasiado alto');
+    const breakdown = collectBreakdown();
+    if (breakdown.any && breakdown.total !== closing) throw new Error('El efectivo contado no coincide con el desglose de billetes. Corrige el contado o ajusta el desglose.');
     const btn = $('#closeShiftSubmit');
     if (btn) { btn.disabled = true; btn.textContent = 'Cerrando…'; }
     try {
-      const shift = await api('/api/shifts/close', { method: 'POST', body: { closing_cash_cents: closing } });
+      const shift = await api('/api/shifts/close', { method: 'POST', body: { closing_cash_cents: closing, cash_breakdown: breakdown.json } });
       const diffText = shift.difference_cents === 0
         ? 'caja cuadrada'
         : (shift.difference_cents < 0 ? `faltante ${money(-shift.difference_cents)}` : `sobrante ${money(shift.difference_cents)}`);
       toast(`Turno #${shift.id} cerrado · ${diffText}`);
       closeModal();
       await renderRoute();
+      if (state.user && state.route === 'ventas') refocusSaleEl('saleValue');
     } catch (err) {
       toast(err.message || 'No se pudo cerrar el turno', 'error');
       updateCloseShiftPreview();
@@ -1795,6 +2078,7 @@
           <p class="page-desc">Ventas por producto, medios de pago y evolución diaria de los últimos siete días, cerrados a las 00:00 hora Perú.</p>
         </div>
         <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="export-csv">${icon('download')}Exportar CSV</button>
           <button class="btn btn-ghost" type="button" data-action="go" data-route="ventas">${icon('receipt')}Ver ventas</button>
           <button class="btn btn-primary" type="button" data-action="toggle-chat">${icon('drop')}Preguntar a Gotita</button>
         </div>
@@ -1945,7 +2229,13 @@
     const action = el.dataset.action;
     switch (action) {
       case 'toggle-chat': toggleChat(); break;
-      case 'role': setRole(el.dataset.role || ''); break;
+      case 'logout': doLogout(); break;
+      case 'toggle-sound': toggleSound(); break;
+      case 'print-ticket':
+        try { window.print(); } catch { toast('No se pudo abrir la impresión', 'error'); }
+        break;
+      case 'export-csv': downloadReportCsv(); break;
+      case 'backup-db': runBackup(); break;
       case 'sale-product': {
         const p = state.products.find((x) => x.id === Number(el.dataset.id));
         if (!p) break;
@@ -2078,7 +2368,7 @@
     if (t.closest('#payForm')) { updatePayPreview(); return; }
     if (t.closest('#customerForm')) { updateCustomerPreview(); return; }
     if (t.closest('#openShiftForm')) { updateOpenShiftPreview(); return; }
-    if (t.closest('#closeShiftForm')) { updateCloseShiftPreview(); return; }
+    if (t.closest('#closeShiftForm')) { onCloseShiftInput(t); return; }
   }
 
   function onInput(e) {
@@ -2095,7 +2385,7 @@
     if (t.closest('#payForm')) { updatePayPreview(); return; }
     if (t.closest('#customerForm')) { updateCustomerPreview(); return; }
     if (t.closest('#openShiftForm')) { updateOpenShiftPreview(); return; }
-    if (t.closest('#closeShiftForm')) { updateCloseShiftPreview(); return; }
+    if (t.closest('#closeShiftForm')) { onCloseShiftInput(t); return; }
   }
 
   async function onSubmit(e) {
@@ -2107,6 +2397,10 @@
     if (kind === 'assistant') {
       const input = $('#chatInput');
       if (input) await sendChat(input.value);
+      return;
+    }
+    if (kind === 'login') {
+      await submitLogin(form);
       return;
     }
     try {
@@ -2144,7 +2438,7 @@
     if (e.key === 'Tab') trapTab(e);
   }
 
-  function init() {
+  async function init() {
     updateClock();
     setInterval(updateClock, 1000);
     applyRole();
@@ -2156,8 +2450,15 @@
     document.addEventListener('keydown', onKeydown);
     const scrim = $('#scrim');
     if (scrim) scrim.addEventListener('click', closeSidebar);
-    refreshShell();
-    renderRoute();
+    const token = getToken();
+    if (!token) { showLogin(); return; }
+    try {
+      const me = await api('/api/auth/me', { retry: false });
+      await enterApp(me);
+    } catch (err) {
+      if (err && err.status === 401) showLogin('Tu sesión expiró. Ingresa de nuevo.');
+      else showLogin(err && err.message ? err.message : 'No se pudo conectar con el servidor local');
+    }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
