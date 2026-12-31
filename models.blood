@@ -1,9 +1,14 @@
 namespace grifo
 
+pub const APP_VERSION: str = "0.2.0"
+pub const SCHEMA_VERSION: i64 = 3i64
+
 /// Error that maps cleanly to an HTTP JSON response.
 @derive(Show)
 pub enum AppErr {
     BadRequest { message: str },
+    Unauthorized { message: str },
+    Forbidden { message: str },
     NotFound { message: str },
     Conflict { message: str },
     Db { detail: str },
@@ -72,6 +77,7 @@ pub struct SaleView {
 pub struct ShiftView {
     pub id: i64,
     pub operator: str,
+    pub user_id: i64,
     pub opened_at: str,
     pub closed_at: str,
     pub opening_cash_cents: i64,
@@ -80,7 +86,40 @@ pub struct ShiftView {
     pub difference_cents: i64,
     pub total_sales_cents: i64,
     pub sales_count: i64,
+    pub cash_breakdown: str,
     pub status: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct UserView {
+    pub id: i64,
+    pub username: str,
+    pub name: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct LoginRequest {
+    pub username: str,
+    pub password: str,
+}
+
+@derive(std.Json)
+pub struct LoginResponse {
+    pub token: str,
+    pub expires_at: str,
+    pub user: UserView,
+}
+
+@derive(std.Json)
+pub struct OkView {
+    pub ok: bool,
+}
+
+@derive(std.Json)
+pub struct BackupView {
+    pub ok: bool,
+    pub file: str,
 }
 
 @derive(sql.Row, std.Json, Show, Eq)
@@ -165,6 +204,7 @@ pub struct Dashboard {
     pub shift_expected_cash_cents: i64,
     pub shift_total_sales_cents: i64,
     pub shift_sales_count: i64,
+    pub shift_long: bool,
     pub products_count: i64,
     pub customers_count: i64,
     pub credit_outstanding_cents: i64,
@@ -206,11 +246,13 @@ pub struct RefillRequest {
 pub struct OpenShiftRequest {
     pub operator: str,
     pub opening_cash_cents: i64,
+    pub user_id: i64 = 0i64,
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub struct CloseShiftRequest {
     pub closing_cash_cents: i64,
+    pub cash_breakdown: str = "",
 }
 
 @derive(std.Json)

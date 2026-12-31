@@ -3,6 +3,8 @@ namespace grifo
 fn app_err_text(e: AppErr) -> str {
     match e {
         AppErr.BadRequest { message } => message.clone(),
+        AppErr.Unauthorized { message } => message.clone(),
+        AppErr.Forbidden { message } => message.clone(),
         AppErr.NotFound { message } => message.clone(),
         AppErr.Conflict { message } => message.clone(),
         AppErr.Db { detail } => detail.clone(),

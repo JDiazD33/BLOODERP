@@ -1,0 +1,182 @@
+namespace grifo
+
+// Auth local por usuarios y sesiones bearer.
+// - Contraseñas: Argon2id (19 MiB, 2 pasadas, 1 hilo), salt aleatorio de 16 bytes.
+// - Sesiones: token aleatorio de 32 bytes (solo se guarda su SHA-256 en SQLite), 12 h.
+// - El rol vive en la tabla users, no en el navegador.
+
+const HASH_MEM_KIB: u32 = 19456u32
+const HASH_ITER: u32 = 2u32
+const HASH_PAR: u32 = 1u32
+const HASH_OUT_LEN: u64 = 32u64
+const SESSION_HOURS: i64 = 12i64
+
+@derive(sql.Row)
+priv struct UserAuthRow {
+    pub id: i64,
+    pub username: str,
+    pub name: str,
+    pub role: str,
+    pub password_salt: str,
+    pub password_hash: str,
+}
+
+priv fn hash_password(password: str, salt_hex: str) -> str fails { AppErr } {
+    let salt = try {
+        std.enc.hex_decode_vec(salt_hex)?
+    } catch {
+        _ => fail AppErr.Db { detail: "Salt de contraseña inválido" },
+    }
+    let pw = std.bytes.of_str(password)
+    let out = try {
+        std.crypto.argon2id(pw.view_of(), salt.view_of(), HASH_MEM_KIB, HASH_ITER, HASH_PAR, HASH_OUT_LEN)?
+    } catch {
+        e => fail AppErr.Db { detail: std.text.show(e) },
+    }
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn ct_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+priv fn verify_password(password: str, salt_hex: str, expected_hex: str) -> bool fails { AppErr } {
+    let expected = try {
+        std.enc.hex_decode_vec(expected_hex)?
+    } catch {
+        _ => return false,
+    }
+    let salt = try {
+        std.enc.hex_decode_vec(salt_hex)?
+    } catch {
+        _ => return false,
+    }
+    let pw = std.bytes.of_str(password)
+    let out = try {
+        std.crypto.argon2id(pw.view_of(), salt.view_of(), HASH_MEM_KIB, HASH_ITER, HASH_PAR, HASH_OUT_LEN)?
+    } catch {
+        e => fail AppErr.Db { detail: std.text.show(e) },
+    }
+    ct_equal(out.view_of(), expected.view_of())
+}
+
+priv fn token_digest(token: str) -> str {
+    let raw = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn seed_user(username: str, name: str, role: str, password: str) -> () needs { sql.Db } fails { AppErr } {
+    let salt = try {
+        sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let hash = hash_password(password, salt)?
+    try {
+        let _ = sql"INSERT INTO users(username, name, role, password_salt, password_hash, active, created_at) VALUES($username, $name, $role, $salt, $hash, 1, datetime('now'))".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+}
+
+/// Crea las cuentas demo solo si la tabla users está vacía. No pisa usuarios existentes.
+pub fn ensure_default_users() -> bool needs { sql.Db } fails { AppErr } {
+    let count = try {
+        sql"SELECT count(*) FROM users".scalar<i64>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    if count > 0i64 { return false }
+    seed_user("admin", "Administrador", "admin", "admin123")?
+    seed_user("ana", "Ana Torres", "operador", "operador123")?
+    seed_user("luis", "Luis Paredes", "operador", "operador123")?
+    true
+}
+
+pub fn login(req: LoginRequest) -> LoginResponse needs { sql.Db } fails { AppErr } {
+    let username: str = std.text.ascii_lower_str(req.username.trim()).clone()
+    if username.len() == 0u64 || req.password.len() == 0u64 {
+        fail AppErr.BadRequest { message: "Escribe usuario y contraseña" }
+    }
+    if username.len() > 40u64 || req.password.len() > 128u64 {
+        fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" }
+    }
+    let row = try {
+        sql"SELECT id, username, name, role, password_salt, password_hash FROM users WHERE username = $username AND active = 1".query_opt<UserAuthRow>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let user = match row {
+        .Some(u) => u,
+        .None => fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" },
+    }
+    let ok = verify_password(req.password, user.password_salt, user.password_hash)?
+    if !ok {
+        fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" }
+    }
+    let _ = try {
+        sql"DELETE FROM sessions WHERE expires_at <= datetime('now')".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let token = try {
+        sql"SELECT lower(hex(randomblob(32)))".scalar<str>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let digest = token_digest(token)
+    let user_id: i64 = user.id
+    let expire_mod: str = "+12 hours"
+    try {
+        let _ = sql"INSERT INTO sessions(user_id, token_hash, created_at, expires_at) VALUES($user_id, $digest, datetime('now'), datetime('now', $expire_mod))".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let expires_at = try {
+        sql"SELECT strftime('%Y-%m-%dT%H:%M:%SZ', expires_at) FROM sessions WHERE token_hash = $digest".scalar<str>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    LoginResponse {
+        token,
+        expires_at,
+        user: UserView { id: user.id, username: user.username, name: user.name, role: user.role },
+    }
+}
+
+/// Devuelve el usuario dueño de un token vigente, o None si no existe/expiró.
+pub fn authenticate_token(token: str) -> Option<UserView> needs { sql.Db } fails { AppErr } {
+    if token.len() < 32u64 || token.len() > 128u64 { return Option.None }
+    let digest = token_digest(token)
+    let row = try {
+        sql"SELECT u.id AS id, u.username AS username, u.name AS name, u.role AS role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $digest AND s.expires_at > datetime('now') AND u.active = 1".query_opt<UserView>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    row
+}
+
+pub fn logout(token: str) -> bool needs { sql.Db } fails { AppErr } {
+    let digest = token_digest(token)
+    let changed = try {
+        sql"DELETE FROM sessions WHERE token_hash = $digest".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    changed > 0i64
+}
+
+pub fn list_users() -> Vec<UserView> needs { sql.Db } fails { AppErr } {
+    let rows = try {
+        sql"SELECT id, username, name, role FROM users WHERE active = 1 ORDER BY id".query_as<UserView>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    rows
+}

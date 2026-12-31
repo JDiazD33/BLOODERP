@@ -1,0 +1,114 @@
+namespace grifo
+
+priv fn err_text(e: AppErr) -> str {
+    match e {
+        AppErr.BadRequest { message } => message.clone(),
+        AppErr.Unauthorized { message } => message.clone(),
+        AppErr.Forbidden { message } => message.clone(),
+        AppErr.NotFound { message } => message.clone(),
+        AppErr.Conflict { message } => message.clone(),
+        AppErr.Db { detail } => detail.clone(),
+    }
+}
+
+test "auth: login, sesión, logout y roles persistentes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let created = ensure_default_users()?
+        assert created
+        assert !ensure_default_users()?
+
+        let admin = login(LoginRequest { username: "admin", password: "admin123" })?
+        assert admin.user.role == "admin"
+        assert admin.user.name == "Administrador"
+        assert admin.token.len == 64u64
+        let me = authenticate_token(admin.token)?
+        match me {
+            .Some(u) => {
+                assert u.id == admin.user.id
+                assert u.username == "admin"
+            },
+            .None => assert false,
+        }
+
+        let ana = login(LoginRequest { username: "ANA", password: "operador123" })?
+        assert ana.user.role == "operador"
+        assert ana.user.name == "Ana Torres"
+
+        let bad = try {
+            let _ = login(LoginRequest { username: "ana", password: "incorrecta" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert bad == "Usuario o contraseña incorrectos"
+
+        let ghost = try {
+            let _ = login(LoginRequest { username: "nadie", password: "operador123" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert ghost == "Usuario o contraseña incorrectos"
+
+        let bye = logout(admin.token)?
+        assert bye
+        assert authenticate_token(admin.token)? == Option.None
+        assert authenticate_token("token-inventado-de-mas-de-32-caracteres")? == Option.None
+
+        let users = list_users()?
+        assert users.len() == 3u64
+    }
+}
+
+test "auth: permisos por rol" {
+    assert role_allows("admin", 21u32)
+    assert role_allows("admin", 15u32)
+    assert role_allows("admin", 27u32)
+    assert !role_allows("operador", 21u32)
+    assert !role_allows("operador", 15u32)
+    assert !role_allows("operador", 27u32)
+    assert !role_allows("operador", 31u32)
+    assert role_allows("operador", 9u32)
+    assert role_allows("operador", 11u32)
+    assert role_allows("operador", 14u32)
+    assert !role_allows("operador", 12u32)
+    assert role_allows("cualquiera", 29u32)
+}
+
+test "ops: migración de turnos, desglose de caja y csv" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE shifts(id INTEGER PRIMARY KEY, operator TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '', opening_cash_cents INTEGER NOT NULL, closing_cash_cents INTEGER NOT NULL DEFAULT 0, expected_cash_cents INTEGER NOT NULL DEFAULT 0, difference_cents INTEGER NOT NULL DEFAULT 0, total_sales_cents INTEGER NOT NULL DEFAULT 0, sales_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL); INSERT INTO shifts(operator, opened_at, opening_cash_cents, status) VALUES('Ana Torres', datetime('now'), 10000, 'open')")?
+        init_schema()?
+        let schema = schema_version()?
+        assert schema == 3i64
+        let open = get_open_shift()?
+        match open {
+            .Some(s) => {
+                assert s.user_id == 0i64
+                assert s.cash_breakdown == ""
+            },
+            .None => assert false,
+        }
+        let bad = try {
+            let _ = close_shift(CloseShiftRequest { closing_cash_cents: 10000, cash_breakdown: "no-json" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert bad == "Desglose de caja inválido"
+        let closed = close_shift(CloseShiftRequest { closing_cash_cents: 10000, cash_breakdown: "{\"b100\":1}" })?
+        assert closed.status == "closed"
+        assert closed.cash_breakdown == "{\"b100\":1}"
+        assert closed.difference_cents == 0i64
+
+        seed_demo()?
+        let csv = report_csv()?
+        assert csv.contains("por_producto")
+        assert csv.contains("por_medio_pago")
+        assert csv.contains("descargas")
+        let d = dashboard()?
+        assert d.shift_long == false
+        assert d.shift_open
+    }
+}

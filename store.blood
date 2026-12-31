@@ -41,6 +41,21 @@ priv struct PumpStationProbe {
     pub station: str,
 }
 
+@derive(sql.Row, Copy)
+priv struct ShiftUserIdProbe {
+    pub user_id: i64,
+}
+
+@derive(sql.Row)
+priv struct ShiftBreakdownProbe {
+    pub cash_breakdown: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct LongShiftProbe {
+    pub is_long: i64,
+}
+
 pub fn init_schema() -> () needs { sql.Db } fails { sql.Error } {
     sql.exec_script("
 CREATE TABLE IF NOT EXISTS products(
@@ -75,6 +90,7 @@ CREATE TABLE IF NOT EXISTS customers(
 CREATE TABLE IF NOT EXISTS shifts(
     id INTEGER PRIMARY KEY,
     operator TEXT NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
     opened_at TEXT NOT NULL,
     closed_at TEXT NOT NULL DEFAULT '',
     opening_cash_cents INTEGER NOT NULL,
@@ -83,8 +99,32 @@ CREATE TABLE IF NOT EXISTS shifts(
     difference_cents INTEGER NOT NULL DEFAULT 0,
     total_sales_cents INTEGER NOT NULL DEFAULT 0,
     sales_count INTEGER NOT NULL DEFAULT 0,
+    cash_breakdown TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schema_meta(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE TABLE IF NOT EXISTS sales(
     id INTEGER PRIMARY KEY,
     shift_id INTEGER NOT NULL,
@@ -116,7 +156,35 @@ CREATE INDEX IF NOT EXISTS idx_sales_product ON sales(product_id);
 ")?
     ensure_sales_columns()?
     ensure_pumps_columns()?
+    ensure_shifts_columns()?
     ensure_pumps()?
+    record_schema_version()?
+}
+
+fn ensure_shifts_columns() -> () needs { sql.Db } fails { sql.Error } {
+    let has_user = try {
+        let _ = sql"SELECT user_id FROM shifts LIMIT 0".query_as<ShiftUserIdProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_user {
+        sql.exec_script("ALTER TABLE shifts ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")?
+    }
+    let has_breakdown = try {
+        let _ = sql"SELECT cash_breakdown FROM shifts LIMIT 0".query_as<ShiftBreakdownProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_breakdown {
+        sql.exec_script("ALTER TABLE shifts ADD COLUMN cash_breakdown TEXT NOT NULL DEFAULT ''")?
+    }
+}
+
+fn record_schema_version() -> () needs { sql.Db } fails { sql.Error } {
+    let version: str = "3"
+    let _ = sql"INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', $version)".exec()?
 }
 
 fn ensure_pumps_columns() -> () needs { sql.Db } fails { sql.Error } {
@@ -567,13 +635,9 @@ pub fn list_refills(limit: i64) -> Vec<RefillView> needs { sql.Db } fails { AppE
     rows
 }
 
-fn shift_select() -> str {
-    "SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts"
-}
-
 pub fn get_open_shift() -> Option<ShiftView> needs { sql.Db } fails { AppErr } {
     let row = try {
-        sql"SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts WHERE status = 'open' ORDER BY id DESC LIMIT 1".query_opt<ShiftView>()?
+        sql"SELECT id, operator, user_id, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, cash_breakdown, status FROM shifts WHERE status = 'open' ORDER BY id DESC LIMIT 1".query_opt<ShiftView>()?
     } catch {
         e => fail map_db_error(e)
     }
@@ -583,7 +647,7 @@ pub fn get_open_shift() -> Option<ShiftView> needs { sql.Db } fails { AppErr } {
 pub fn list_shifts(limit: i64) -> Vec<ShiftView> needs { sql.Db } fails { AppErr } {
     let lim: i64 = if limit <= 0i64 { 20i64 } else { if limit > 100i64 { 100i64 } else { limit } }
     let rows = try {
-        sql"SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts ORDER BY id DESC LIMIT $lim".query_as<ShiftView>()?
+        sql"SELECT id, operator, user_id, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, cash_breakdown, status FROM shifts ORDER BY id DESC LIMIT $lim".query_as<ShiftView>()?
     } catch {
         e => fail map_db_error(e)
     }
@@ -599,8 +663,9 @@ pub fn open_shift(req: OpenShiftRequest) -> ShiftView needs { sql.Db } fails { A
     if req.opening_cash_cents > 100000000i64 { fail AppErr.BadRequest { message: "El fondo de caja es demasiado alto" } }
     let existing = get_open_shift()?
     if existing is .Some(_) { fail AppErr.Conflict { message: "Ya hay un turno abierto" } }
+    let actor_id: i64 = req.user_id
     let row = try {
-        sql"INSERT INTO shifts(operator, opened_at, opening_cash_cents, status) VALUES($operator, datetime('now'), ${req.opening_cash_cents}, 'open') RETURNING id".returning_one<IdRow>()?
+        sql"INSERT INTO shifts(operator, user_id, opened_at, opening_cash_cents, status) VALUES($operator, $actor_id, datetime('now'), ${req.opening_cash_cents}, 'open') RETURNING id".returning_one<IdRow>()?
     } catch {
         e => fail map_db_error(e)
     }
@@ -609,7 +674,7 @@ pub fn open_shift(req: OpenShiftRequest) -> ShiftView needs { sql.Db } fails { A
 
 fn get_shift(id: i64) -> ShiftView needs { sql.Db } fails { AppErr } {
     let row = try {
-        sql"SELECT id, operator, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, status FROM shifts WHERE id = $id".query_one<ShiftView>()?
+        sql"SELECT id, operator, user_id, strftime('%Y-%m-%dT%H:%M:%SZ', opened_at) AS opened_at, CASE WHEN closed_at = '' THEN '' ELSE strftime('%Y-%m-%dT%H:%M:%SZ', closed_at) END AS closed_at, opening_cash_cents, closing_cash_cents, expected_cash_cents, difference_cents, total_sales_cents, sales_count, cash_breakdown, status FROM shifts WHERE id = $id".query_one<ShiftView>()?
     } catch {
         e => fail map_db_error(e)
     }
@@ -619,6 +684,15 @@ fn get_shift(id: i64) -> ShiftView needs { sql.Db } fails { AppErr } {
 pub fn close_shift(req: CloseShiftRequest) -> ShiftView needs { sql.Db } fails { AppErr } {
     if req.closing_cash_cents < 0i64 { fail AppErr.BadRequest { message: "El efectivo contado no puede ser negativo" } }
     if req.closing_cash_cents > 100000000i64 { fail AppErr.BadRequest { message: "El efectivo contado es demasiado alto" } }
+    let breakdown: str = req.cash_breakdown.trim().clone()
+    if breakdown.len() > 900u64 { fail AppErr.BadRequest { message: "El desglose de billetes es demasiado largo" } }
+    if breakdown.len() > 0u64 {
+        let first: u8 = std.text.byte(breakdown, 0u64)
+        let last: u8 = std.text.byte(breakdown, breakdown.len() - 1u64)
+        if first != 123u8 || last != 125u8 {
+            fail AppErr.BadRequest { message: "Desglose de caja inválido" }
+        }
+    }
     let open = get_open_shift()?
     let shift = match open {
         .Some(s) => s,
@@ -632,7 +706,7 @@ pub fn close_shift(req: CloseShiftRequest) -> ShiftView needs { sql.Db } fails {
     let expected: i64 = shift.opening_cash_cents + totals.cash_cents
     let difference: i64 = req.closing_cash_cents - expected
     try {
-        let _ = sql"UPDATE shifts SET status = 'closed', closed_at = datetime('now'), closing_cash_cents = ${req.closing_cash_cents}, expected_cash_cents = $expected, difference_cents = $difference, total_sales_cents = ${totals.total_cents}, sales_count = ${totals.sales_count} WHERE id = ${shift.id}".exec()?
+        let _ = sql"UPDATE shifts SET status = 'closed', closed_at = datetime('now'), closing_cash_cents = ${req.closing_cash_cents}, expected_cash_cents = $expected, difference_cents = $difference, total_sales_cents = ${totals.total_cents}, sales_count = ${totals.sales_count}, cash_breakdown = $breakdown WHERE id = ${shift.id}".exec()?
     } catch {
         e => fail map_db_error(e)
     }
@@ -773,6 +847,11 @@ pub fn dashboard() -> Dashboard needs { sql.Db } fails { AppErr } {
             } catch {
                 e => fail map_db_error(e)
             }
+            let long_probe = try {
+                sql"SELECT CASE WHEN opened_at <= datetime('now', '-8 hours') THEN 1 ELSE 0 END AS is_long FROM shifts WHERE id = ${s.id}".query_one<LongShiftProbe>()?
+            } catch {
+                e => fail map_db_error(e)
+            }
             Dashboard {
                 today_sales_cents: today.total_cents,
                 today_volume_centi: today.fuel_volume_centi,
@@ -788,6 +867,7 @@ pub fn dashboard() -> Dashboard needs { sql.Db } fails { AppErr } {
                 shift_expected_cash_cents: s.opening_cash_cents + cash,
                 shift_total_sales_cents: shift_total,
                 shift_sales_count: shift_count,
+                shift_long: long_probe.is_long == 1i64,
                 products_count,
                 customers_count,
                 credit_outstanding_cents: credit_out,
@@ -813,6 +893,7 @@ pub fn dashboard() -> Dashboard needs { sql.Db } fails { AppErr } {
             shift_expected_cash_cents: 0i64,
             shift_total_sales_cents: 0i64,
             shift_sales_count: 0i64,
+            shift_long: false,
             products_count,
             customers_count,
             credit_outstanding_cents: credit_out,
