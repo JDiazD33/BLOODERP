@@ -1,0 +1,69 @@
+namespace grifo
+
+/// Copia consistente de SQLite en backups/ (VACUUM INTO). Requiere que el directorio exista.
+pub fn backup_database() -> BackupView needs { sql.Db } fails { AppErr } {
+    let file = try {
+        sql"SELECT 'backups/grifo-' || strftime('%Y%m%d-%H%M%S', 'now') || '-' || substr(lower(hex(randomblob(2))), 1, 4) || '.db'".scalar<str>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let stmt: str = "VACUUM INTO '${file}'"
+    try {
+        sql.exec_script(stmt)?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    BackupView { ok: true, file }
+}
+
+pub fn schema_version() -> i64 needs { sql.Db } fails { AppErr } {
+    let raw = try {
+        sql"SELECT CAST(value AS INTEGER) AS value FROM schema_meta WHERE key = 'schema_version'".query_opt<SchemaMetaRow>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    match raw {
+        .Some(row) => row.value,
+        .None => 0i64,
+    }
+}
+
+@derive(sql.Row, Copy)
+priv struct SchemaMetaRow {
+    pub value: i64,
+}
+
+fn csv_cell(value: str) -> str {
+    let clean = std.text.replace(value, "\"", "\"\"")
+    "\"$clean\""
+}
+
+/// Reporte de 7 días en CSV con secciones para hoja de cálculo.
+pub fn report_csv() -> str needs { sql.Db } fails { AppErr } {
+    let r = report()?
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("seccion,campo_1,campo_2,campo_3,campo_4")
+    lines.push("resumen,ventas_total_cents,volumen_total_centi,operaciones,descargas_total_cents")
+    lines.push("resumen,\"${r.total_sales_cents}\",\"${r.total_volume_centi}\",\"${r.total_count}\",\"${r.refills_total_cents}\"")
+    lines.push("")
+    lines.push("por_producto,producto,tag,unidad,cantidad_centi,total_cents")
+    for p in r.by_product {
+        lines.push("por_producto,\"${csv_cell(p.name)}\",\"${csv_cell(p.tag)}\",\"${csv_cell(p.unit)}\",\"${p.quantity_centi}\",\"${p.total_cents}\"")
+    }
+    lines.push("")
+    lines.push("por_medio_pago,medio_pago,operaciones,total_cents")
+    for p in r.by_payment {
+        lines.push("por_medio_pago,\"${csv_cell(p.method)}\",\"${p.count}\",\"${p.total_cents}\"")
+    }
+    lines.push("")
+    lines.push("por_dia,dia,total_cents,cantidad_centi,operaciones")
+    for d in r.by_day {
+        lines.push("por_dia,\"${csv_cell(d.day)}\",\"${d.total_cents}\",\"${d.quantity_centi}\",\"${d.count}\"")
+    }
+    lines.push("")
+    lines.push("descargas,fecha,producto,unidad,cantidad_centi,costo_unitario_cents,total_cents,proveedor")
+    for f in r.refills {
+        lines.push("descargas,\"${csv_cell(f.created_at)}\",\"${csv_cell(f.product_name)}\",\"${csv_cell(f.unit)}\",\"${f.quantity_centi}\",\"${f.unit_cost_cents}\",\"${f.total_cents}\",\"${csv_cell(f.supplier)}\"")
+    }
+    std.text.join(lines, "\n")
+}

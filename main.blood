@@ -4,15 +4,23 @@ namespace grifo
 struct Health {
     pub ok: bool,
     pub service: str,
+    pub version: str,
+    pub schema_version: i64,
     pub assistant: str,
+    pub auth: str,
 }
 
-fn err_response(e: AppErr) -> http.Response {
+fn err_response(e: AppErr) -> http.Response needs { std.sys.Stdio } {
     match e {
         AppErr.BadRequest { message } => http.Response.error_json(400, "bad_request", message),
+        AppErr.Unauthorized { message } => http.Response.error_json(401, "unauthorized", message),
+        AppErr.Forbidden { message } => http.Response.error_json(403, "forbidden", message),
         AppErr.NotFound { message } => http.Response.error_json(404, "not_found", message),
         AppErr.Conflict { message } => http.Response.error_json(409, "conflict", message),
-        AppErr.Db { detail } => http.Response.error_json(500, "db_error", detail),
+        AppErr.Db { detail } => {
+            std.sys.Stdio.eprintln("[grifo][error] db: $detail")
+            http.Response.error_json(500, "db_error", "Error interno de base de datos")
+        },
     }
 }
 
@@ -25,17 +33,104 @@ fn parse_body<T: std.Json>(req: http.Request) -> T fails { AppErr } {
     parsed
 }
 
-fn handle_api(req: http.Request) -> http.Response needs { sql.Db } fails { AppErr } {
-    let rid: u32 = req.route_id()
+fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(value) => {
+            let trimmed = value.trim().clone()
+            if trimmed.len() == 0u64 { fallback.clone() } else { trimmed }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+fn parse_port(raw: str) -> Option<u16> {
+    let s = raw.trim()
+    if s.len() == 0u64 || s.len() > 5u64 { return Option.None }
+    let acc: u32 = 0u32
+    for i in 0..s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if !std.text.is_ascii_digit(b) { return Option.None }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    if acc == 0u32 || acc > 65535u32 { return Option.None }
+    Option.Some(acc.to_u16())
+}
+
+fn parse_ipv4(raw: str) -> Option<u32> {
+    let parts = std.text.split(raw.trim(), ".")
+    if parts.len() != 4u64 { return Option.None }
+    let acc: u32 = 0u32
+    for part in parts {
+        if part.len() == 0u64 || part.len() > 3u64 { return Option.None }
+        let val: u32 = 0u32
+        for i in 0..part.len() {
+            let b: u8 = std.text.byte(part, i)
+            if !std.text.is_ascii_digit(b) { return Option.None }
+            val = val * 10u32 + (b - 48u8).to_u32()
+        }
+        if val > 255u32 { return Option.None }
+        acc = (acc << 8u32) | val
+    }
+    Option.Some(acc)
+}
+
+/// Rutas públicas: health y login. Operador despacha, consulta y abre/cierra caja.
+/// Solo admin: precios, clientes/cartera, reportes/CSV, usuarios y respaldos.
+pub fn role_allows(role: str, rid: u32) -> bool {
     match rid {
-        4u32 => http.Response.json(200, Health { ok: true, service: "El Grifo ERP", assistant: "demo" }),
+        29u32 | 30u32 => true,
+        5u32 | 6u32 | 7u32 | 8u32 | 9u32 | 10u32 | 11u32 | 13u32 | 14u32 | 19u32 => role == "operador" || role == "admin",
+        12u32 | 15u32 | 16u32 | 17u32 | 18u32 | 21u32 | 27u32 | 31u32 | 32u32 => role == "admin",
+        _ => false,
+    }
+}
+
+fn handle_api(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } fails { AppErr } {
+    let rid: u32 = req.route_id()
+    if rid == 4u32 {
+        return http.Response.json(200, Health {
+            ok: true,
+            service: "El Grifo ERP",
+            version: APP_VERSION,
+            schema_version: schema_version()?,
+            assistant: "demo",
+            auth: "bearer",
+        })
+    }
+    if rid == 28u32 {
+        let body: LoginRequest = parse_body<LoginRequest>(req)?
+        let logged = login(body)?
+        std.sys.Stdio.eprintln("[grifo][auth] login usuario=${logged.user.username} rol=${logged.user.role}")
+        return http.Response.json(200, logged)
+    }
+    let token: str = match req.bearer() {
+        .Some(t) => t.clone(),
+        .None => {
+            std.sys.Stdio.eprintln("[grifo][auth] rechazado rid=$rid motivo=sin_token")
+            fail AppErr.Unauthorized { message: "Inicia sesión para continuar" }
+        },
+    }
+    let user: UserView = match authenticate_token(token)? {
+        .Some(u) => u,
+        .None => {
+            std.sys.Stdio.eprintln("[grifo][auth] rechazado rid=$rid motivo=token_invalido")
+            fail AppErr.Unauthorized { message: "Sesión expirada o inválida. Inicia sesión de nuevo." }
+        },
+    }
+    if !role_allows(user.role, rid) {
+        std.sys.Stdio.eprintln("[grifo][auth] prohibido usuario=${user.username} rol=${user.role} rid=$rid")
+        fail AppErr.Forbidden { message: "Tu perfil no tiene permiso para esta acción" }
+    }
+    match rid {
         5u32 => http.Response.json(200, dashboard()?),
         6u32 => http.Response.json(200, list_products()?),
         7u32 => http.Response.json(200, list_pumps()?),
         8u32 => http.Response.json(200, list_sales(100i64)?),
         9u32 => {
             let body: NewSale = parse_body<NewSale>(req)?
-            http.Response.json(201, create_sale(body)?)
+            let sale = create_sale(body)?
+            std.sys.Stdio.eprintln("[grifo][venta] id=${sale.id} total_cents=${sale.total_cents} medio=${sale.payment_method} usuario=${user.username}")
+            http.Response.json(201, sale)
         },
         10u32 => http.Response.json(200, list_refills(30i64)?),
         11u32 => {
@@ -45,11 +140,19 @@ fn handle_api(req: http.Request) -> http.Response needs { sql.Db } fails { AppEr
         12u32 => http.Response.json(200, list_shifts(30i64)?),
         13u32 => {
             let body: OpenShiftRequest = parse_body<OpenShiftRequest>(req)?
-            http.Response.json(201, open_shift(body)?)
+            if user.role == "operador" {
+                body.operator = user.name.clone()
+            }
+            body.user_id = user.id
+            let shift = open_shift(body)?
+            std.sys.Stdio.eprintln("[grifo][turno] abierto id=${shift.id} operador=${shift.operator} usuario=${user.username}")
+            http.Response.json(201, shift)
         },
         14u32 => {
             let body: CloseShiftRequest = parse_body<CloseShiftRequest>(req)?
-            http.Response.json(200, close_shift(body)?)
+            let shift = close_shift(body)?
+            std.sys.Stdio.eprintln("[grifo][turno] cerrado id=${shift.id} diferencia_cents=${shift.difference_cents} usuario=${user.username}")
+            http.Response.json(200, shift)
         },
         15u32 => http.Response.json(200, list_customers()?),
         16u32 => {
@@ -69,6 +172,24 @@ fn handle_api(req: http.Request) -> http.Response needs { sql.Db } fails { AppEr
             let body: PriceUpdate = parse_body<PriceUpdate>(req)?
             http.Response.json(200, update_product_price(body)?)
         },
+        27u32 => {
+            let csv: str = report_csv()?
+            http.Response.text(200, csv)
+                .with_content_type("text/csv; charset=utf-8")
+                .with_header("Content-Disposition", "attachment; filename=\"reporte-grifo.csv\"")
+        }
+        29u32 => {
+            let closed = logout(token)?
+            std.sys.Stdio.eprintln("[grifo][auth] logout usuario=${user.username}")
+            http.Response.json(200, OkView { ok: closed })
+        },
+        30u32 => http.Response.json(200, user),
+        31u32 => {
+            let backup = backup_database()?
+            std.sys.Stdio.eprintln("[grifo][respaldo] archivo=${backup.file} usuario=${user.username}")
+            http.Response.json(200, backup)
+        },
+        32u32 => http.Response.json(200, list_users()?),
         _ => fail AppErr.NotFound { message: "Ruta no encontrada" },
     }
 }
@@ -83,7 +204,7 @@ fn static_file(path: str, content_type: str) -> http.Response needs { std.sys.Fs
         .with_header("Cache-Control", "no-store")
 }
 
-layer GrifoApp: http.App needs { sql.Db, std.sys.Fs } {
+layer GrifoApp: http.App needs { sql.Db, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", 0u32)?
         b.add(http.Method.Get, "/app.css", 1u32)?
@@ -112,6 +233,12 @@ layer GrifoApp: http.App needs { sql.Db, std.sys.Fs } {
         b.add(http.Method.Get, "/fonts/openmono-bold-latin.woff2", 24u32)?
         b.add(http.Method.Get, "/fonts/openmono-kinky-400.woff2", 25u32)?
         b.add(http.Method.Get, "/fonts/openmono-brand-700.woff2", 26u32)?
+        b.add(http.Method.Get, "/api/reports/export.csv", 27u32)?
+        b.add(http.Method.Post, "/api/auth/login", 28u32)?
+        b.add(http.Method.Post, "/api/auth/logout", 29u32)?
+        b.add(http.Method.Get, "/api/auth/me", 30u32)?
+        b.add(http.Method.Post, "/api/admin/backup", 31u32)?
+        b.add(http.Method.Get, "/api/users", 32u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -137,13 +264,59 @@ layer GrifoApp: http.App needs { sql.Db, std.sys.Fs } {
 }
 
 pub fn main() fails { std.sys.IoError, sql.Error, http.RouteConflict } {
-    provide { std.sys.Host, sql.sqlite.Open("grifo.db", .{}), GrifoApp } {
-        init_schema()?
-        let seeded: bool = seed_if_empty()?
-        if seeded {
-            std.sys.Stdio.eprintln("Base demo creada en grifo.db")
+    provide { std.sys.Host } {
+        let port: u16 = match parse_port(env_or("PORT", "8080")) {
+            .Some(p) => p,
+            .None => {
+                std.sys.Stdio.eprintln("[grifo] PORT inválido; uso 8080")
+                8080u16
+            },
         }
-        std.sys.Stdio.eprintln("El Grifo · Blood ERP -> http://127.0.0.1:8080")
-        http.serve(8080)?
+        let addr: u32 = match parse_ipv4(env_or("HOST", "127.0.0.1")) {
+            .Some(a) => a,
+            .None => {
+                std.sys.Stdio.eprintln("[grifo] HOST inválido; uso 127.0.0.1")
+                http.LOOPBACK
+            },
+        }
+        let host_label = env_or("HOST", "127.0.0.1")
+        let db_path: str = env_or("DB_PATH", "grifo.db")
+        let dirs_ok: bool = try {
+            std.sys.Fs.make_dir_all("backups")?
+            true
+        } catch {
+            _ => false
+        }
+        if !dirs_ok {
+            std.sys.Stdio.eprintln("[grifo] Aviso: no se pudo crear backups/")
+        }
+        provide { sql.sqlite.Open(db_path.clone(), .{}), GrifoApp } {
+            init_schema()?
+            let users_created = try {
+                ensure_default_users()?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("[grifo] Error creando usuarios: ${std.text.show(e)}")
+                    false
+                },
+            }
+            let seeded: bool = seed_if_empty()?
+            if seeded {
+                std.sys.Stdio.eprintln("[grifo] Base demo creada en $db_path")
+            }
+            if users_created {
+                std.sys.Stdio.eprintln("[grifo] Usuarios demo: admin/admin123 · ana/operador123 · luis/operador123")
+            }
+            if dirs_ok {
+                try {
+                    let b = backup_database()?
+                    std.sys.Stdio.eprintln("[grifo] Respaldo inicial: ${b.file}")
+                } catch {
+                    _ => std.sys.Stdio.eprintln("[grifo] Aviso: no se pudo crear respaldo inicial")
+                }
+            }
+            std.sys.Stdio.eprintln("[grifo] El Grifo · Blood ERP v$APP_VERSION -> http://$host_label:$port (DB $db_path)")
+            http.serve_with(port, http.ServeOptions { addr }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+        }
     }
 }
