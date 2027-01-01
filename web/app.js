@@ -20,6 +20,7 @@
   const pctOf = (a, b) => (b > 0 ? Math.max(0, Math.min(100, Math.round((a * 100) / b))) : 0);
   const levelOf = (p) => (p.capacity_centi > 0 ? Math.max(0, Math.min(100, (p.stock_centi * 100) / p.capacity_centi)) : 0);
   const oneLine = (s, max = 42) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
+  const ticketNo = (sale) => (sale && sale.ticket_number) || `B001-${String((sale && sale.id) || 0).padStart(6, '0')}`;
 
   const dtFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'America/Lima', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
   const timeFmt = new Intl.DateTimeFormat('es-PE', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -50,12 +51,18 @@
   /* ---------- input filters & validators (server re-validates) ---------- */
   const MAX_MONEY_CENTS = 10000000;
   const MAX_CASH_CENTS = 100000000;
+  const LARGE_DIFF_CENTS = 5000;
   const hasLetter = (s) => /[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]/.test(String(s || ''));
   const validPlate = (s) => /^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(String(s || ''));
   const validDocument = (s) => /^(\d{8}|\d{11})$/.test(String(s || ''));
   const validName = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 80 && hasLetter(t); };
   const validOperator = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 60 && hasLetter(t); };
   const validSupplier = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 80 && hasLetter(t); };
+  const validUserFullName = (s) => { const t = String(s || '').trim(); return t.length >= 3 && t.length <= 60 && hasLetter(t); };
+  const validUsername = (s) => /^[a-z][a-z0-9._-]{2,23}$/.test(String(s || '').trim());
+  const validNewPassword = (s) => { const t = String(s || ''); return t.length >= 8 && t.length <= 128; };
+  const validRuc = (s) => { const t = String(s || '').trim(); return t === '' || /^\d{11}$/.test(t); };
+  const validGrifoName = (s) => { const t = String(s || '').trim(); return t.length >= 2 && t.length <= 60 && hasLetter(t); };
   const FILTERS = {
     decimal(v) {
       let s = String(v ?? '').replace(/,/g, '.').replace(/[^\d.]/g, '');
@@ -85,6 +92,12 @@
     count(v) {
       return String(v ?? '').replace(/\D/g, '').slice(0, 4);
     },
+    businessName(v) {
+      return String(v ?? '').replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 .&'\-]/g, '').replace(/\s{2,}/g, ' ').slice(0, 60);
+    },
+    address(v) {
+      return String(v ?? '').replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 .,#°º/\-]/g, '').replace(/\s{2,}/g, ' ').slice(0, 120);
+    },
   };
   function applyFilter(input) {
     if (!(input instanceof HTMLInputElement)) return;
@@ -113,10 +126,13 @@
     turnos: { crumb: 'Turnos y caja' },
     clientes: { crumb: 'Clientes' },
     reportes: { crumb: 'Reportes' },
+    usuarios: { crumb: 'Usuarios' },
+    configuracion: { crumb: 'Configuración' },
+    auditoria: { crumb: 'Auditoría' },
   };
   const ROLES = {
     operador: { label: 'Operador', home: 'ventas', routes: ['ventas', 'tanques'] },
-    admin: { label: 'Administrador', home: 'panel', routes: ['panel', 'ventas', 'tanques', 'productos', 'turnos', 'clientes', 'reportes'] },
+    admin: { label: 'Administrador', home: 'panel', routes: ['panel', 'ventas', 'tanques', 'productos', 'turnos', 'clientes', 'reportes', 'usuarios', 'configuracion', 'auditoria'] },
   };
   const TOKEN_KEY = 'grifo_token';
   const SOUND_KEY = 'grifo_sound';
@@ -147,6 +163,10 @@
     bolt: { body: '<path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/>' },
     fuel: { body: '<path d="M14 3H7a2 2 0 0 0-2 2v16h10V5a2 2 0 0 0-1-2z"/><path d="M5 11h10"/><path d="M14 8h2l3 3v7a1.5 1.5 0 0 1-3 0v-4h-2"/>' },
     download: { body: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 21h16"/>' },
+    lock: { body: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="M12 15v2.5"/>' },
+    refresh: { body: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>' },
+    key: { body: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.8 12.2 20 3M15.5 7.5l3 3M12.5 10.5l2 2"/>' },
+    trash: { body: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/>' },
   };
   const icon = (name) => {
     const it = ICONS[name];
@@ -156,6 +176,32 @@
   };
   const emptyState = (title, text, iconName = 'drop') => `<div class="empty">${icon(iconName)}<strong>${esc(title)}</strong><p>${esc(text)}</p></div>`;
   const paymentBadge = (method) => `<span class="badge badge-${esc(method)}">${esc(payLabel(method))}</span>`;
+  const ROLE_LABEL = { admin: 'Administrador', operador: 'Operador' };
+  const roleLabel = (role) => ROLE_LABEL[role] || role || '—';
+  const AUDIT_LABEL = {
+    'shift.open': 'Apertura de turno',
+    'shift.close': 'Cierre de turno',
+    'product.price': 'Cambio de precio',
+    'auth.login': 'Inicio de sesión',
+    'auth.login_failed': 'Login fallido',
+    'auth.logout': 'Cierre de sesión',
+    'auth.password_change': 'Cambio de contraseña',
+    'backup.create': 'Respaldo',
+    'settings.update': 'Configuración',
+    'user.create': 'Usuario creado',
+    'user.update': 'Usuario editado',
+    'user.password_reset': 'Contraseña restablecida',
+    'user.active': 'Estado de usuario',
+    'user.revoke_sessions': 'Sesiones revocadas',
+  };
+  const auditLabel = (action) => AUDIT_LABEL[action] || action || '—';
+  const auditTone = (action) => {
+    if (action === 'auth.login_failed') return 'red';
+    if (action === 'shift.close' || action === 'product.price' || action === 'backup.create') return 'yellow';
+    if (action.startsWith('user.') || action === 'settings.update') return 'pink';
+    if (action === 'auth.login' || action === 'shift.open') return 'green';
+    return 'lav';
+  };
 
   /* ---------- state ---------- */
   const STATION_KEY = 'grifo_station';
@@ -172,6 +218,11 @@
     shifts: [],
     refills: [],
     report: null,
+    users: [],
+    audit: [],
+    settings: { grifo_name: 'El Grifo', grifo_ruc: '', grifo_address: '' },
+    activity: null,
+    pendingClose: null,
     sale: { product_id: 0, mode: 'monto', amount: '20', quantity: '10', qty_fresh: true, payment_method: 'efectivo', cash_received: '', pump_id: 0, customer_id: 0, plate: '' },
     chat: { open: false, busy: false, greeted: false, messages: [], suggestions: ['¿Cómo están los tanques?', '¿Cuánto vendimos hoy?', 'Resumen del turno', '¿Quién debe más?'] },
     renderToken: 0,
@@ -291,6 +342,18 @@
     toast(next ? 'Sonido de venta activado' : 'Sonido de venta desactivado');
     if (next) playSaleSound();
   }
+  function settingsTicketBrandHTML(settings, preview = false) {
+    const cfg = settings || state.settings || {};
+    const name = String(cfg.grifo_name || 'El Grifo').trim() || 'El Grifo';
+    const ruc = String(cfg.grifo_ruc || '').trim();
+    const address = String(cfg.grifo_address || '').trim();
+    return `<div class="ticket-brand">
+      <strong>${esc(name.toUpperCase())}</strong>
+      <span>Estación de servicio · comprobante de venta</span>
+      ${ruc ? `<span class="ticket-brand-meta">RUC ${esc(ruc)}</span>` : ''}
+      ${address ? `<span class="ticket-brand-meta">${esc(preview ? oneLine(address, 48) : address)}</span>` : ''}
+    </div>`;
+  }
   function ticketHTML(sale) {
     const isCash = sale.payment_method === 'efectivo';
     const who = state.user ? state.user.name : '';
@@ -303,8 +366,8 @@
       ? `<div class="ticket-line ticket-sub"><span>Efectivo recibido</span><span>${money(sale.cash_received_cents)}</span></div><div class="ticket-line ticket-sub"><span>Vuelto</span><span>${money(sale.change_cents)}</span></div>`
       : '';
     return `<div class="ticket-sheet" id="ticketSheet">
-      <div class="ticket-brand"><strong>EL GRIFO</strong><span>Estación de servicio · comprobante de venta</span></div>
-      <div class="ticket-meta"><span>VENTA #${sale.id}</span><span>${esc(fmtDT(sale.created_at))}</span></div>
+      ${settingsTicketBrandHTML(state.settings)}
+      <div class="ticket-meta"><span>${esc(ticketNo(sale))}</span><span>${esc(fmtDT(sale.created_at))}</span></div>
       <div class="ticket-lines">
         <div class="ticket-line"><span>${esc(sale.product_name)} (${esc(sale.product_tag)})</span></div>
         <div class="ticket-line"><span>${qty(sale.quantity_centi, sale.unit)} × ${money(sale.unit_price_cents)}</span><b>${money(sale.total_cents)}</b></div>
@@ -317,18 +380,28 @@
       <p class="ticket-thanks">¡Gracias por su compra!</p>
     </div>`;
   }
-  function openTicketModal(sale) {
-    openModal(modalShell('Venta registrada', `Recibo #${sale.id} · ${money(sale.total_cents)}`, `
-      <div class="ticket-success" aria-hidden="true"><span><svg viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span></div>
+  function openTicketModal(sale, opts = {}) {
+    const reprint = !!opts.reprint;
+    openModal(modalShell(reprint ? 'Reimprimir ticket' : 'Venta registrada', `Recibo ${esc(ticketNo(sale))} · ${money(sale.total_cents)}`, `
+      ${reprint ? '' : '<div class="ticket-success" aria-hidden="true"><span><svg viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span></div>'}
       ${ticketHTML(sale)}
       <div class="modal-actions ticket-actions">
-        <button class="btn btn-ghost" type="button" data-action="close-modal">Nueva venta</button>
+        <button class="btn btn-ghost" type="button" data-action="close-modal">${reprint ? 'Cerrar' : 'Nueva venta'}</button>
         <button class="btn btn-primary" type="button" data-action="print-ticket">${icon('receipt')}Imprimir ticket</button>
       </div>
     `));
     const modal = $('#modal-root .modal');
     if (modal) modal.classList.add('modal-ticket');
-    playSaleSound();
+    if (!reprint) playSaleSound();
+  }
+  function findSale(id) {
+    const n = Number(id);
+    const groups = [state.sales, (state.dashboard && state.dashboard.recent_sales) || []];
+    for (const list of groups) {
+      const found = (list || []).find((s) => s.id === n);
+      if (found) return found;
+    }
+    return null;
   }
   async function downloadReportCsv() {
     const token = getToken();
@@ -357,6 +430,7 @@
   async function runBackup() {
     try {
       const res = await api('/api/admin/backup', { method: 'POST' });
+      noteAction('Respaldo creado · ' + res.file);
       toast(`Respaldo creado: ${res.file}`);
     } catch (err) {
       toast(err.message || 'No se pudo crear el respaldo', 'error');
@@ -364,6 +438,39 @@
   }
 
   /* ---------- shell ---------- */
+  function setTopActivity(kind, text) {
+    if (!text) return;
+    state.activity = { kind, text };
+    const host = $('#topActivity');
+    const label = $('#topActivityText');
+    if (!host || !label) return;
+    host.dataset.kind = kind;
+    label.textContent = text;
+    host.title = text;
+    host.hidden = false;
+  }
+  const noteAction = (text) => setTopActivity('action', text);
+  const noteSale = (sale) => setTopActivity('sale', `Última venta ${ticketNo(sale)} · ${money(sale.total_cents)}`);
+  function applySettings() {
+    const s = state.settings || {};
+    const name = String(s.grifo_name || 'El Grifo').trim() || 'El Grifo';
+    $$('[data-brand-name]').forEach((el) => { el.textContent = name.toUpperCase(); });
+    const crumbBrand = $('#crumbBrand');
+    if (crumbBrand) crumbBrand.textContent = oneLine(name, 28);
+    const role = ROLES[state.role] ? state.role : 'operador';
+    document.title = `${name} · ${role === 'operador' ? 'Despacho rápido' : 'ERP en Blood'}`;
+  }
+  async function loadSettings() {
+    try {
+      const s = await api('/api/settings', { retry: false });
+      state.settings = {
+        grifo_name: s.grifo_name || 'El Grifo',
+        grifo_ruc: s.grifo_ruc || '',
+        grifo_address: s.grifo_address || '',
+      };
+    } catch { /* usa valores por defecto si no hay sesión o red */ }
+    applySettings();
+  }
   function updateClock() {
     const el = $('#clock');
     if (el) el.textContent = clockFmt.format(new Date()).replace(',', ' ·');
@@ -398,6 +505,7 @@
       const d = await api('/api/dashboard');
       state.dashboard = d;
       renderShellShift();
+      if (!state.activity && d.recent_sales && d.recent_sales.length) noteSale(d.recent_sales[0]);
     } catch { /* shell stays as-is */ }
   }
   function updateSoundToggle() {
@@ -414,6 +522,7 @@
     const user = state.user;
     document.body.dataset.role = role;
     $$('.nav-item').forEach((a) => { a.hidden = !conf.routes.includes(a.dataset.nav); });
+    $$('[data-admin-only]').forEach((el) => { el.hidden = role !== 'admin'; });
     const card = $('#userCard');
     if (card) card.hidden = !user;
     if (user) {
@@ -426,8 +535,15 @@
     if (brand) brand.setAttribute('href', '#' + conf.home);
     const ventasLabel = $('[data-nav-label="ventas"]');
     if (ventasLabel) ventasLabel.textContent = role === 'operador' ? 'Despacho' : 'Ventas';
-    document.title = role === 'operador' ? 'El Grifo · Despacho rápido' : 'El Grifo · ERP en Blood';
+    applySettings();
     updateSoundToggle();
+  }
+  function clearTopActivity() {
+    state.activity = null;
+    const host = $('#topActivity');
+    if (host) { host.hidden = true; host.removeAttribute('data-kind'); }
+    const label = $('#topActivityText');
+    if (label) label.textContent = '';
   }
   function showLogin(message = '') {
     state.user = null;
@@ -435,6 +551,10 @@
     state.route = null;
     state.shifts = [];
     state.customers = [];
+    state.users = [];
+    state.audit = [];
+    state.pendingClose = null;
+    clearTopActivity();
     setToken('');
     closeModal();
     closeSidebar();
@@ -458,11 +578,13 @@
   async function enterApp(user) {
     state.user = user;
     state.role = user.role === 'admin' ? 'admin' : 'operador';
+    state.activity = null;
     const loginEl = $('#login');
     if (loginEl) loginEl.hidden = true;
     document.body.classList.remove('is-locked');
     applyRole();
-    await refreshShell();
+    await Promise.all([loadSettings(), refreshShell()]);
+    applySettings();
     await renderRoute();
   }
   async function submitLogin(form) {
@@ -599,25 +721,27 @@
     if (!sales || !sales.length) return emptyState('Aún no hay ventas', 'Registra la primera venta del turno desde la sección Ventas.', 'receipt');
     if (compact) {
       return `<div class="table-wrap"><table class="data">
-        <thead><tr><th>Recibo</th><th>Producto</th><th class="num">Total</th><th>Pago</th></tr></thead>
+        <thead><tr><th>Recibo</th><th>Producto</th><th class="num">Total</th><th>Pago</th><th></th></tr></thead>
         <tbody>${sales.map((s) => `<tr>
-          <td class="nowrap"><div class="cell-main"><strong>#${s.id}</strong></div><span class="cell-sub">${esc(fmtTime(s.created_at))}</span></td>
+          <td class="nowrap"><div class="cell-main"><strong>${esc(ticketNo(s))}</strong></div><span class="cell-sub">${esc(fmtTime(s.created_at))}</span></td>
           <td><div class="cell-main"><strong>${esc(s.product_name)}</strong><span class="tag">${esc(s.product_tag)}</span></div><span class="cell-sub">${qty(s.quantity_centi, s.unit)}${s.customer_name ? ' · ' + esc(oneLine(s.customer_name, 26)) : ''}${s.plate ? ' · ' + esc(s.plate) : ''}</span></td>
           <td class="num cell-amt">${money(s.total_cents)}${s.payment_method === 'efectivo' && s.change_cents > 0 ? `<span class="cell-sub">Vuelto ${money(s.change_cents)}</span>` : ''}</td>
           <td>${paymentBadge(s.payment_method)}</td>
+          <td class="num"><button class="panel-link reprint-link" type="button" data-action="reprint-sale" data-id="${s.id}" aria-label="Reimprimir ticket ${esc(ticketNo(s))}">Reimprimir</button></td>
         </tr>`).join('')}</tbody>
       </table></div>`;
     }
     return `<div class="table-wrap table-wrap--scroll"><table class="data">
-      <thead><tr><th>Recibo</th><th>Producto</th><th class="num">Cantidad</th><th class="num">Total</th><th>Pago</th><th>Cliente / placa</th><th>Surtidor</th></tr></thead>
+      <thead><tr><th>Recibo</th><th>Producto</th><th class="num">Cantidad</th><th class="num">Total</th><th>Pago</th><th>Cliente / placa</th><th>Surtidor</th><th></th></tr></thead>
       <tbody>${sales.map((s) => `<tr>
-        <td class="nowrap"><div class="cell-main"><strong>#${s.id}</strong></div><span class="cell-sub">${esc(fmtDT(s.created_at))}</span></td>
+        <td class="nowrap"><div class="cell-main"><strong>${esc(ticketNo(s))}</strong></div><span class="cell-sub">${esc(fmtDT(s.created_at))}</span></td>
         <td><div class="cell-main"><strong>${esc(s.product_name)}</strong><span class="tag">${esc(s.product_tag)}</span></div><span class="cell-sub">${money(s.unit_price_cents)} / ${esc(s.unit)}</span></td>
         <td class="num">${qty(s.quantity_centi, s.unit)}</td>
         <td class="num cell-amt">${money(s.total_cents)}</td>
         <td>${paymentBadge(s.payment_method)}${s.payment_method === 'efectivo' && s.cash_received_cents > s.total_cents ? `<span class="cell-sub">Recibió ${money(s.cash_received_cents)} · Vuelto ${money(s.change_cents)}</span>` : ''}</td>
         <td>${s.customer_name ? `<div class="cell-main"><strong>${esc(oneLine(s.customer_name, 28))}</strong></div>` : '<span class="muted">—</span>'}${s.plate ? `<span class="cell-sub">${esc(s.plate)}</span>` : ''}</td>
         <td class="nowrap muted">${esc(s.pump_name || 'Mostrador')}</td>
+        <td class="num"><button class="btn btn-soft btn-sm" type="button" data-action="reprint-sale" data-id="${s.id}">Reimprimir</button></td>
       </tr>`).join('')}</tbody>
     </table></div>`;
   }
@@ -1087,6 +1211,7 @@
     btn.disabled = bad.length > 0;
   }
   async function submitSale(form) {
+    if (state.dashboard && !state.dashboard.shift_open) throw new Error('No hay turno abierto. Abre la caja primero.');
     const product = state.products.find((p) => p.id === state.sale.product_id);
     if (!product) throw new Error('Elige un combustible');
     const fd = new FormData(form);
@@ -1137,7 +1262,8 @@
     try {
       const sale = await api('/api/sales', { method: 'POST', body: payload });
       const vuelto = sale.change_cents > 0 ? ` · Vuelto ${money(sale.change_cents)}` : '';
-      toast(`Venta #${sale.id} registrada · ${money(sale.total_cents)}${vuelto}`);
+      noteSale(sale);
+      toast(`Venta ${ticketNo(sale)} registrada · ${money(sale.total_cents)}${vuelto}`);
       state.sale = { product_id: product.id, mode, amount: defaultAmountFor(), quantity: defaultQtyFor(), qty_fresh: true, payment_method: 'efectivo', cash_received: '', pump_id: pumpId, customer_id: 0, plate: '' };
       await renderRoute();
       refreshShell();
@@ -1181,17 +1307,68 @@
             <select id="stationSelect" aria-label="Estación de trabajo">${names.map((n) => `<option value="${esc(n)}"${n === state.station ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>
           </label>`;
   }
+  const POS_SHORTCUTS = [
+    { keys: ['F1'], desc: 'Mostrar esta ayuda de atajos' },
+    { keys: ['F2'], desc: 'Enfocar el monto o volumen de la venta' },
+    { keys: ['F3'], desc: 'Enfocar el efectivo recibido (si el pago es en efectivo)' },
+    { keys: ['F4'], desc: 'Alternar medio de pago entre Efectivo y Tarjeta' },
+    { keys: ['F6'], desc: 'Alternar tipo de venta entre Monto y Volumen' },
+    { keys: ['F9'], desc: 'Registrar la venta si los datos son válidos (también Ctrl+Enter)' },
+    { keys: ['Enter'], desc: 'Confirmar el formulario activo' },
+    { keys: ['Esc'], desc: 'Cerrar una ventana, el asistente o el menú' },
+  ];
+  function shortcutHintHTML() {
+    return `<p class="shortcut-bar" aria-label="Atajos de teclado del POS">
+      <span><kbd>F1</kbd> Atajos</span>
+      <span><kbd>F2</kbd> Valor</span>
+      <span><kbd>F4</kbd> Efectivo / Tarjeta</span>
+      <span><kbd>F6</kbd> Modo</span>
+      <span><kbd>F9</kbd> Registrar</span>
+    </p>`;
+  }
+  function posLockHTML() {
+    return `<div class="pos-lock" role="status">
+      <span class="pos-lock-icon" aria-hidden="true">${icon('lock')}</span>
+      <strong>Caja cerrada</strong>
+      <p>No hay turno abierto. El despacho está bloqueado hasta abrir caja.</p>
+      <button class="btn btn-primary" type="button" data-action="open-shift-modal">${icon('plus')}Abrir turno</button>
+    </div>`;
+  }
+  function openShortcutsModal() {
+    if (!state.user || state.route !== 'ventas') return;
+    openModal(modalShell('Atajos del POS', 'Teclado para despachar más rápido en la pantalla de ventas.', `
+      <div class="shortcut-list">
+        ${POS_SHORTCUTS.map((s) => `<div class="shortcut-row"><span>${esc(s.desc)}</span><span class="shortcut-keys">${s.keys.map((k) => `<kbd>${esc(k)}</kbd>`).join('')}</span></div>`).join('')}
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-primary" type="button" data-action="close-modal">Entendido</button>
+      </div>
+    `));
+  }
   function posHTML(d) {
     const s = state.sale;
     const product = state.products.find((p) => p.id === s.product_id) || state.products[0];
     if (!product) return `<div class="page-head"><div><p class="overline">Despacho rápido</p><h1>Vende <em>al toque</em></h1></div></div>${emptyState('Sin combustibles', 'No hay combustibles cargados en el sistema.', 'fuel')}`;
     const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    const formHTML = `<form data-form="sale" id="saleForm" autocomplete="off" novalidate>
+            ${saleModeHTML(product)}
+            <div id="saleValueField" data-mode="${s.mode === 'volumen' ? 'volumen' : 'monto'}">${saleValueFieldHTML(product)}</div>
+            <div class="keypad" role="group" aria-label="Teclado numérico">
+              ${keys.map((k) => `<button class="key" type="button" data-action="keypad" data-key="${k}">${k}</button>`).join('')}
+              <button class="key key--soft" type="button" data-action="keypad" data-key="clear">C</button>
+              <button class="key" type="button" data-action="keypad" data-key="0">0</button>
+              <button class="key key--soft" type="button" data-action="keypad" data-key="del" aria-label="Borrar último dígito">⌫</button>
+            </div>
+            ${saleCommonFieldsHTML(product, true)}
+            ${salePreviewHTML(product)}
+            <button class="btn btn-primary btn-block pos-submit" id="saleSubmit" type="submit">${icon('check')}Registrar venta</button>
+          </form>`;
     return `
       <div class="page-head reveal" style="--i:0">
         <div>
           <p class="overline">Despacho rápido · perfil operador</p>
           <h1>Vende <em>al toque</em></h1>
-          <p class="page-desc">Elige combustible, monto o volumen y medio de pago. En efectivo calcula el vuelto al toque. Presiona Enter para registrar la venta.</p>
+          <p class="page-desc">Elige combustible, monto o volumen y medio de pago. En efectivo calcula el vuelto al toque. Presiona <kbd>F1</kbd> para ver los atajos o <kbd>F9</kbd> para registrar la venta.</p>
         </div>
         <div class="page-actions">
           ${stationPickerHTML()}
@@ -1213,20 +1390,15 @@
           </section>
         </div>
         <section class="panel pos-ticket reveal" style="--i:2">
-          <div class="panel-head"><h2>Nueva venta</h2><span class="hint">${esc(product.tag)} · ${esc(product.unit)}</span></div>
-          <form data-form="sale" id="saleForm" autocomplete="off" novalidate>
-            ${saleModeHTML(product)}
-            <div id="saleValueField" data-mode="${s.mode === 'volumen' ? 'volumen' : 'monto'}">${saleValueFieldHTML(product)}</div>
-            <div class="keypad" role="group" aria-label="Teclado numérico">
-              ${keys.map((k) => `<button class="key" type="button" data-action="keypad" data-key="${k}">${k}</button>`).join('')}
-              <button class="key key--soft" type="button" data-action="keypad" data-key="clear">C</button>
-              <button class="key" type="button" data-action="keypad" data-key="0">0</button>
-              <button class="key key--soft" type="button" data-action="keypad" data-key="del" aria-label="Borrar último dígito">⌫</button>
+          <div class="panel-head">
+            <h2>Nueva venta</h2>
+            <div class="pos-head-tools">
+              <span class="hint">${esc(product.tag)} · ${esc(product.unit)}</span>
+              <button class="panel-link" type="button" data-action="shortcuts-modal">Atajos (F1)</button>
             </div>
-            ${saleCommonFieldsHTML(product, true)}
-            ${salePreviewHTML(product)}
-            <button class="btn btn-primary btn-block pos-submit" id="saleSubmit" type="submit">${icon('check')}Registrar venta</button>
-          </form>
+          </div>
+          ${shortcutHintHTML()}
+          ${d.shift_open ? formHTML : posLockHTML()}
         </section>
       </div>`;
   }
@@ -1248,8 +1420,15 @@
       ${lowStockNoticeHTML()}
       <div class="sale-grid">
         <section class="panel reveal" style="--i:1">
-          <div class="panel-head"><h2>Nueva venta</h2><span class="hint">${d.shift_open ? `Turno #${d.shift_id} · ${esc(oneLine(d.shift_operator, 18))}` : 'Caja cerrada'}</span></div>
-          <div id="saleFormWrap">${saleFormHTML()}</div>
+          <div class="panel-head">
+            <h2>Nueva venta</h2>
+            <div class="pos-head-tools">
+              <span class="hint">${d.shift_open ? `Turno #${d.shift_id} · ${esc(oneLine(d.shift_operator, 18))}` : 'Caja cerrada'}</span>
+              <button class="panel-link" type="button" data-action="shortcuts-modal">Atajos (F1)</button>
+            </div>
+          </div>
+          ${shortcutHintHTML()}
+          <div id="saleFormWrap">${d.shift_open ? saleFormHTML() : posLockHTML()}</div>
         </section>
         <section class="panel reveal" style="--i:2">
           <div class="panel-head"><h2>Historial reciente</h2><span class="hint">${sales.length} venta${sales.length === 1 ? '' : 's'}</span></div>
@@ -1710,6 +1889,7 @@
     if (btn) { btn.disabled = true; btn.textContent = 'Abriendo…'; }
     try {
       const shift = await api('/api/shifts/open', { method: 'POST', body: { operator, opening_cash_cents: cash } });
+      noteAction(`Turno #${shift.id} abierto · ${shift.operator}`);
       toast(`Turno #${shift.id} abierto para ${shift.operator}`);
       closeModal();
       await renderRoute();
@@ -1722,6 +1902,16 @@
   function openCloseShiftModal() {
     const d = state.dashboard;
     if (!d || !d.shift_open) { toast('No hay turno abierto para cerrar', 'error'); return; }
+    const draft = state.pendingClose;
+    state.pendingClose = null;
+    const draftCounts = {};
+    if (draft && draft.breakdown && draft.breakdown.json) {
+      try {
+        const parsed = JSON.parse(draft.breakdown.json);
+        Object.keys(parsed).forEach((k) => { draftCounts[k] = parsed[k]; });
+      } catch { /* sin desglose */ }
+    }
+    const closeValue = draft ? (draft.closing / 100).toFixed(2) : (d.shift_expected_cash_cents / 100).toFixed(2);
     openModal(modalShell('Cerrar caja', `Turno #${d.shift_id} · ${esc(d.shift_operator)} · abierto ${esc(fmtDT(d.shift_opened_at))}`, `
       <form data-form="close-shift" id="closeShiftForm" autocomplete="off" novalidate>
         <div class="stat-grid" style="margin-top:0">
@@ -1733,14 +1923,15 @@
         </div>
         <div class="field">
           <label class="lbl" for="closeCash">Efectivo contado en caja (S/)</label>
-          <div class="input-affix"><span>S/</span><input class="input" id="closeCash" name="closing_cash" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${(d.shift_expected_cash_cents / 100).toFixed(2)}" autocomplete="off"></div>
+          <div class="input-affix"><span>S/</span><input class="input" id="closeCash" name="closing_cash" type="text" inputmode="decimal" maxlength="9" data-filter="decimal" value="${closeValue}" autocomplete="off"></div>
         </div>
         <div class="field">
           <span class="lbl">Desglose de billetes y monedas <span class="opt">· opcional, suma el contado</span></span>
           <div class="denom-grid">
-            ${DENOMS.map(([key, cents, label]) => `<label class="denom"><span>${label}</span><input class="input" type="text" inputmode="numeric" maxlength="4" data-filter="count" data-denom="${key}" data-cents="${cents}" placeholder="0" autocomplete="off" aria-label="Cantidad de ${label}"></label>`).join('')}
+            ${DENOMS.map(([key, cents, label]) => `<label class="denom"><span>${label}</span><input class="input" type="text" inputmode="numeric" maxlength="4" data-filter="count" data-denom="${key}" data-cents="${cents}" placeholder="0" value="${Object.prototype.hasOwnProperty.call(draftCounts, key) ? esc(draftCounts[key]) : ''}" autocomplete="off" aria-label="Cantidad de ${label}"></label>`).join('')}
           </div>
         </div>
+        <div class="notice notice-red close-large-notice" id="closeLargeNotice" hidden><span><strong>Diferencia de ${money(LARGE_DIFF_CENTS)} o más.</strong> Se pedirá una confirmación adicional antes de cerrar el turno.</span></div>
         <div class="preview" id="closeShiftPreview" aria-live="polite">
           <div class="preview-main" id="closeShiftPreviewMain">Diferencia S/ 0.00</div>
           <div class="preview-sub" id="closeShiftPreviewSub">Caja cuadrada.</div>
@@ -1786,20 +1977,25 @@
     if (!d || !form) return;
     const closeInput = $('#closeCash', form);
     const closing = parseMoney(closeInput ? closeInput.value : '');
-    const box = $('#closeShiftPreview'); const main = $('#closeShiftPreviewMain'); const sub = $('#closeShiftPreviewSub'); const btn = $('#closeShiftSubmit');
+    const box = $('#closeShiftPreview'); const main = $('#closeShiftPreviewMain'); const sub = $('#closeShiftPreviewSub'); const btn = $('#closeShiftSubmit'); const largeNotice = $('#closeLargeNotice', form);
     if (!box || !main || !sub || !btn) return;
     const invalid = !Number.isFinite(closing) || closing < 0;
     const tooHigh = !invalid && closing > MAX_CASH_CENTS;
     setInvalid(closeInput, invalid || tooHigh);
     if (invalid || tooHigh) {
       box.classList.add('is-bad');
+      box.classList.remove('is-large');
+      if (largeNotice) largeNotice.hidden = true;
       main.textContent = 'Monto no válido';
       sub.textContent = tooHigh ? 'El efectivo contado es demasiado alto.' : 'El efectivo contado no puede ser negativo.';
       btn.disabled = true;
       return;
     }
     const diff = closing - d.shift_expected_cash_cents;
+    const large = Math.abs(diff) >= LARGE_DIFF_CENTS;
     box.classList.toggle('is-bad', diff < 0);
+    box.classList.toggle('is-large', large);
+    if (largeNotice) largeNotice.hidden = !large;
     if (diff === 0) {
       main.textContent = 'Diferencia S/ 0.00';
       sub.textContent = 'Caja cuadrada. El turno se cerrará sin faltante ni sobrante.';
@@ -1819,20 +2015,81 @@
     if (closing > MAX_CASH_CENTS) throw new Error('El efectivo contado es demasiado alto');
     const breakdown = collectBreakdown();
     if (breakdown.any && breakdown.total !== closing) throw new Error('El efectivo contado no coincide con el desglose de billetes. Corrige el contado o ajusta el desglose.');
-    const btn = $('#closeShiftSubmit');
+    const d = state.dashboard;
+    const expected = d ? d.shift_expected_cash_cents : 0;
+    const diff = closing - expected;
+    const confirmed = String(fd.get('confirm_large_difference') || '0') === '1';
+    if (!confirmed && Math.abs(diff) >= LARGE_DIFF_CENTS) {
+      openLargeDiffConfirmModal({ closing, breakdown, diff });
+      return;
+    }
+    await finishCloseShift(closing, breakdown, confirmed);
+  }
+  function openLargeDiffConfirmModal(payload) {
+    const d = state.dashboard;
+    if (!d) return;
+    state.pendingClose = payload;
+    const diff = payload.diff;
+    const neg = diff < 0;
+    openModal(modalShell('Confirmar cierre con diferencia', `Turno #${d.shift_id} · ${esc(d.shift_operator)}`, `
+      <div class="confirm-diff ${neg ? 'is-neg' : 'is-pos'}">
+        <span class="confirm-diff-label">${neg ? 'Faltante' : 'Sobrante'}</span>
+        <strong>${money(Math.abs(diff))}</strong>
+        <p>Contaste ${money(payload.closing)} y la caja esperada era ${money(d.shift_expected_cash_cents)}.</p>
+      </div>
+      <div class="notice notice-red"><span><strong>Diferencia de ${money(LARGE_DIFF_CENTS)} o más.</strong> Al confirmar, el cierre quedará registrado en auditoría con esta diferencia.</span></div>
+      <form data-form="close-shift-confirm" id="largeDiffForm" autocomplete="off" novalidate>
+        <input type="hidden" name="closing_cash_cents" value="${payload.closing}">
+        <input type="hidden" name="cash_breakdown" value="${esc(payload.breakdown.json || '')}">
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-shift-modal">Volver y corregir</button>
+          <button class="btn btn-danger" id="closeShiftConfirmSubmit" type="submit">${icon('check')}Confirmar cierre</button>
+        </div>
+      </form>
+    `));
+  }
+  async function submitCloseShiftConfirm(form) {
+    const fd = new FormData(form);
+    const closing = Number(fd.get('closing_cash_cents') || 0);
+    if (!Number.isFinite(closing) || closing < 0) throw new Error('El efectivo contado no puede ser negativo');
+    const rawBreakdown = String(fd.get('cash_breakdown') || '');
+    let breakdown = { json: '', total: 0, any: false, count: 0 };
+    if (rawBreakdown) {
+      try {
+        const parsed = JSON.parse(rawBreakdown);
+        const keys = Object.keys(parsed || {});
+        if (keys.length) breakdown = { json: rawBreakdown, total: 0, any: true, count: keys.length };
+      } catch { /* sin desglose */ }
+    }
+    await finishCloseShift(closing, breakdown, true);
+  }
+  async function finishCloseShift(closing, breakdown, confirmed) {
+    const btn = $('#closeShiftConfirmSubmit') || $('#closeShiftSubmit');
     if (btn) { btn.disabled = true; btn.textContent = 'Cerrando…'; }
     try {
-      const shift = await api('/api/shifts/close', { method: 'POST', body: { closing_cash_cents: closing, cash_breakdown: breakdown.json } });
+      const shift = await api('/api/shifts/close', { method: 'POST', body: { closing_cash_cents: closing, cash_breakdown: breakdown.json, confirm_large_difference: confirmed ? 1 : 0 } });
       const diffText = shift.difference_cents === 0
         ? 'caja cuadrada'
         : (shift.difference_cents < 0 ? `faltante ${money(-shift.difference_cents)}` : `sobrante ${money(shift.difference_cents)}`);
+      state.pendingClose = null;
+      noteAction(`Turno #${shift.id} cerrado · ${diffText}`);
       toast(`Turno #${shift.id} cerrado · ${diffText}`);
       closeModal();
       await renderRoute();
+      refreshShell();
       if (state.user && state.route === 'ventas') refocusSaleEl('saleValue');
     } catch (err) {
       toast(err.message || 'No se pudo cerrar el turno', 'error');
-      updateCloseShiftPreview();
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = `${icon('check')}${confirmed ? 'Confirmar cierre' : 'Cerrar turno'}`;
+      }
+      if ($('#closeShiftForm')) updateCloseShiftPreview();
+      if (!confirmed && err && err.status === 409 && /Confirma el cierre/i.test(err.message || '')) {
+        await refreshShell();
+        const d = state.dashboard;
+        if (d) openLargeDiffConfirmModal({ closing, breakdown, diff: closing - d.shift_expected_cash_cents });
+      }
     }
   }
 
@@ -2137,6 +2394,486 @@
     `);
   };
 
+  /* ---------- view: usuarios ---------- */
+  const userById = (id) => state.users.find((u) => u.id === Number(id));
+  RENDERERS.usuarios = async (token) => {
+    const [users, d] = await Promise.all([api('/api/users'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.users = users; state.dashboard = d;
+    renderShellShift();
+    const active = users.filter((u) => u.active === 1).length;
+    const admins = users.filter((u) => u.active === 1 && u.role === 'admin').length;
+    const operators = users.filter((u) => u.active === 1 && u.role === 'operador').length;
+    const me = state.user ? state.user.id : 0;
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Administración · accesos y contraseñas</p>
+          <h1>Usuarios y <em>accesos</em></h1>
+          <p class="page-desc">Crea cuentas, cambia roles y revoca sesiones. Desactivar un usuario bloquea su ingreso y cierra sus sesiones al instante.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" type="button" data-action="user-modal" data-id="0">${icon('plus')}Nuevo usuario</button>
+        </div>
+      </div>
+      <div class="kpis">
+        ${kpiHTML({ tone: 'red', tag: 'Usuarios totales', ico: 'users', value: `${users.length}`, sub: `<b>${active}</b> activo${active === 1 ? '' : 's'} · <b>${users.length - active}</b> inactivo${users.length - active === 1 ? '' : 's'}` }, 1)}
+        ${kpiHTML({ tone: 'yellow', tag: 'Administradores', ico: 'lock', value: `${admins}`, sub: 'Roles activos con acceso total' }, 2)}
+        ${kpiHTML({ tone: 'lav', tag: 'Operadores activos', ico: 'receipt', value: `${operators}`, sub: 'Acceso limitado a ventas y tanques' }, 3)}
+        ${kpiHTML({ tone: 'green', tag: 'Sesiones', ico: 'key', value: '12 h', sub: 'Duración máxima · tokens revocables' }, 4)}
+      </div>
+      <section class="panel reveal" style="--i:1">
+        <div class="panel-head"><h2>Cuentas del grifo</h2><span class="hint">${users.length} usuario${users.length === 1 ? '' : 's'}</span></div>
+        ${users.length ? `<div class="table-wrap table-wrap--scroll"><table class="data">
+          <thead><tr><th>Usuario</th><th>Rol</th><th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead>
+          <tbody>${users.map((u) => {
+            const activeUser = u.active === 1;
+            const isMe = u.id === me;
+            const canDeactivate = activeUser && !isMe;
+            return `<tr>
+              <td><div class="cell-main"><strong>${esc(u.name)}</strong>${isMe ? '<span class="tag tag--cream">Tú</span>' : ''}</div><span class="cell-sub">@${esc(u.username)} · ID ${u.id}</span></td>
+              <td>${u.role === 'admin' ? '<span class="badge badge-credito">Administrador</span>' : '<span class="badge badge-tarjeta">Operador</span>'}</td>
+              <td>${activeUser ? '<span class="badge badge-open">Activo</span>' : '<span class="badge badge-closed">Inactivo</span>'}</td>
+              <td class="nowrap muted">${esc(fmtDT(u.created_at))}</td>
+              <td>
+                <div class="row-actions">
+                  <button class="btn btn-soft btn-sm" type="button" data-action="user-modal" data-id="${u.id}">Editar</button>
+                  <button class="btn btn-soft btn-sm" type="button" data-action="user-password-modal" data-id="${u.id}">Contraseña</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-action="user-revoke-modal" data-id="${u.id}">Revocar sesiones</button>
+                  ${activeUser
+                    ? `<button class="btn btn-danger btn-sm" type="button" data-action="user-active-modal" data-id="${u.id}" ${canDeactivate ? '' : 'disabled title="No puedes desactivar tu propia cuenta"'}>Desactivar</button>`
+                    : `<button class="btn btn-soft btn-sm" type="button" data-action="user-active-modal" data-id="${u.id}">Reactivar</button>`}
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>` : emptyState('Sin usuarios', 'Crea el primer usuario para dar acceso al sistema.', 'users')}
+      </section>
+    `);
+  };
+  function openUserModal(userId = 0) {
+    const editing = Number(userId) > 0;
+    const u = editing ? userById(userId) : null;
+    if (editing && !u) { toast('Usuario no encontrado', 'error'); return; }
+    openModal(modalShell(editing ? 'Editar usuario' : 'Nuevo usuario', editing ? `@${esc(u.username)} · ID ${u.id}` : 'Crea una cuenta con rol de operador o administrador.', `
+      <form data-form="user" id="userForm" autocomplete="off" novalidate>
+        <input type="hidden" name="user_id" value="${editing ? u.id : 0}">
+        <div class="field">
+          <label class="lbl" for="userUsername">Usuario</label>
+          <input class="input" id="userUsername" name="username" type="text" maxlength="24" value="${editing ? esc(u.username) : ''}" placeholder="ej. carlos" autocapitalize="none" spellcheck="false" autocomplete="off"${editing ? ' disabled' : ''}>
+          <span class="form-hint">${editing ? 'El nombre de usuario no se puede cambiar.' : '3 a 24 caracteres: minúsculas, números, punto, guion o guion bajo.'}</span>
+        </div>
+        <div class="field">
+          <label class="lbl" for="userName">Nombre completo</label>
+          <input class="input" id="userName" name="name" type="text" maxlength="60" data-filter="name" value="${editing ? esc(u.name) : ''}" placeholder="Ej. Carlos Ramírez" autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="lbl" for="userRole">Rol</label>
+          <select class="input" id="userRole" name="role">
+            <option value="operador"${(!editing || u.role === 'operador') ? ' selected' : ''}>Operador · ventas y tanques</option>
+            <option value="admin"${(editing && u.role === 'admin') ? ' selected' : ''}>Administrador · acceso total</option>
+          </select>
+        </div>
+        ${editing ? '' : `<div class="field">
+          <label class="lbl" for="userPassword">Contraseña inicial</label>
+          <input class="input" id="userPassword" name="password" type="password" maxlength="128" autocomplete="new-password" placeholder="Mínimo 8 caracteres">
+          <span class="form-hint">Mínimo 8 caracteres. El usuario podrá cambiarla al entrar.</span>
+        </div>`}
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="userSubmit" type="submit">${icon('check')}${editing ? 'Guardar cambios' : 'Crear usuario'}</button>
+        </div>
+      </form>
+    `));
+  }
+  async function submitUser(form) {
+    const fd = new FormData(form);
+    const userId = Number(fd.get('user_id') || 0);
+    const editing = userId > 0;
+    const nameRaw = String(fd.get('name') || '');
+    const name = nameRaw.trim();
+    const role = String(fd.get('role') || '');
+    const nameInput = $('#userName', form);
+    setInvalid(nameInput, false);
+    if (!validUserFullName(name)) { setInvalid(nameInput, true); throw new Error('Nombre completo no válido (3 a 60 caracteres con letras)'); }
+    if (role !== 'admin' && role !== 'operador') throw new Error('Elige un rol válido');
+    if (!editing) {
+      const username = String(fd.get('username') || '').trim().toLowerCase();
+      const pass = String(fd.get('password') || '');
+      const usernameInput = $('#userUsername', form);
+      const passInput = $('#userPassword', form);
+      setInvalid(usernameInput, false); setInvalid(passInput, false);
+      if (!validUsername(username)) { setInvalid(usernameInput, true); throw new Error('Usuario no válido (3 a 24: minúsculas, números, . _ -)'); }
+      if (!validNewPassword(pass)) { setInvalid(passInput, true); throw new Error('La contraseña debe tener entre 8 y 128 caracteres'); }
+      const btn = $('#userSubmit');
+      if (btn) { btn.disabled = true; btn.textContent = 'Creando…'; }
+      try {
+        const created = await api('/api/users', { method: 'POST', body: { username, name, role, password: pass } });
+        noteAction(`Usuario creado · @${created.username}`);
+        toast(`Usuario @${created.username} creado`);
+        closeModal();
+        await renderRoute();
+        refreshShell();
+      } catch (err) {
+        if (btn) { btn.disabled = false; btn.innerHTML = `${icon('check')}Crear usuario`; }
+        throw err;
+      }
+      return;
+    }
+    const btn = $('#userSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+    try {
+      const updated = await api('/api/users/update', { method: 'POST', body: { user_id: userId, name, role } });
+      noteAction(`Usuario actualizado · @${updated.username}`);
+      toast(`Usuario @${updated.username} actualizado`);
+      if (state.user && updated.id === state.user.id) {
+        state.user = { ...state.user, ...updated };
+        state.role = updated.role === 'admin' ? 'admin' : 'operador';
+        applyRole();
+        if (!ROLES[state.role].routes.includes(state.route)) { closeModal(); go(ROLES[state.role].home); return; }
+      }
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('check')}Guardar cambios`; }
+      throw err;
+    }
+  }
+  function openUserPasswordModal(userId) {
+    const u = userById(userId);
+    if (!u) { toast('Usuario no encontrado', 'error'); return; }
+    openModal(modalShell('Restablecer contraseña', `@${esc(u.username)} · ${esc(u.name)}`, `
+      <div class="notice"><span><strong>Se cerrarán todas las sesiones activas</strong> de este usuario al guardar.</span></div>
+      <form data-form="user-password" id="userPasswordForm" autocomplete="off" novalidate>
+        <input type="hidden" name="user_id" value="${u.id}">
+        <div class="field">
+          <label class="lbl" for="resetPass">Nueva contraseña</label>
+          <input class="input" id="resetPass" name="password" type="password" maxlength="128" autocomplete="new-password" placeholder="Mínimo 8 caracteres">
+        </div>
+        <div class="field">
+          <label class="lbl" for="resetPass2">Confirmar contraseña</label>
+          <input class="input" id="resetPass2" name="password_confirm" type="password" maxlength="128" autocomplete="new-password" placeholder="Repite la contraseña">
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="userPasswordSubmit" type="submit">${icon('key')}Restablecer contraseña</button>
+        </div>
+      </form>
+    `));
+  }
+  async function submitUserPassword(form) {
+    const fd = new FormData(form);
+    const userId = Number(fd.get('user_id') || 0);
+    const pass = String(fd.get('password') || '');
+    const confirm = String(fd.get('password_confirm') || '');
+    const u = userById(userId);
+    if (!u) throw new Error('Usuario no encontrado');
+    const passInput = $('#resetPass', form);
+    const pass2Input = $('#resetPass2', form);
+    setInvalid(passInput, false); setInvalid(pass2Input, false);
+    if (!validNewPassword(pass)) { setInvalid(passInput, true); throw new Error('La contraseña debe tener entre 8 y 128 caracteres'); }
+    if (pass !== confirm) { setInvalid(pass2Input, true); throw new Error('Las contraseñas no coinciden'); }
+    const btn = $('#userPasswordSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Actualizando…'; }
+    try {
+      await api('/api/users/password', { method: 'POST', body: { user_id: userId, password: pass } });
+      if (state.user && userId === state.user.id) { closeModal(); showLogin('Contraseña actualizada. Ingresa con tu nueva contraseña.'); return; }
+      noteAction(`Contraseña restablecida · @${u.username}`);
+      toast(`Contraseña de @${u.username} actualizada`);
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('key')}Restablecer contraseña`; }
+      throw err;
+    }
+  }
+  function openUserActiveModal(userId) {
+    const u = userById(userId);
+    if (!u) { toast('Usuario no encontrado', 'error'); return; }
+    const activate = u.active !== 1;
+    const copy = activate
+      ? `La cuenta @${u.username} volverá a poder iniciar sesión con su contraseña actual.`
+      : `La cuenta @${u.username} no podrá iniciar sesión y sus sesiones activas se cerrarán al instante.`;
+    openModal(modalShell(activate ? 'Reactivar usuario' : 'Desactivar usuario', `@${esc(u.username)} · ${esc(u.name)}`, `
+      <p class="confirm-copy">${esc(copy)}</p>
+      <form data-form="user-active" id="userActiveForm" autocomplete="off" novalidate>
+        <input type="hidden" name="user_id" value="${u.id}">
+        <input type="hidden" name="active" value="${activate ? 1 : 0}">
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn ${activate ? 'btn-primary' : 'btn-danger'}" id="userActiveSubmit" type="submit">${icon('check')}${activate ? 'Reactivar' : 'Desactivar'}</button>
+        </div>
+      </form>
+    `));
+  }
+  async function submitUserActive(form) {
+    const fd = new FormData(form);
+    const userId = Number(fd.get('user_id') || 0);
+    const active = Number(fd.get('active') || 0) === 1 ? 1 : 0;
+    const u = userById(userId);
+    if (!u) throw new Error('Usuario no encontrado');
+    const btn = $('#userActiveSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+    try {
+      const updated = await api('/api/users/active', { method: 'POST', body: { user_id: userId, active } });
+      const label = updated.active === 1 ? 'reactivado' : 'desactivado';
+      noteAction(`Usuario ${label} · @${updated.username}`);
+      toast(`Usuario @${updated.username} ${label}`);
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('check')}${active === 1 ? 'Reactivar' : 'Desactivar'}`; }
+      throw err;
+    }
+  }
+  function openUserRevokeModal(userId) {
+    const u = userById(userId);
+    if (!u) { toast('Usuario no encontrado', 'error'); return; }
+    const isMe = state.user && u.id === state.user.id;
+    const copy = isMe
+      ? `Se cerrarán todas las sesiones de @${u.username}, incluida la tuya actual. Tendrás que iniciar sesión de nuevo.`
+      : `Se cerrarán todas las sesiones activas de @${u.username}. Si está usando el sistema, tendrá que iniciar sesión otra vez.`;
+    openModal(modalShell('Revocar sesiones', `@${esc(u.username)} · ${esc(u.name)}`, `
+      <p class="confirm-copy">${esc(copy)}</p>
+      <form data-form="user-revoke" id="userRevokeForm" autocomplete="off" novalidate>
+        <input type="hidden" name="user_id" value="${u.id}">
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="userRevokeSubmit" type="submit">${icon('refresh')}Revocar sesiones</button>
+        </div>
+      </form>
+    `));
+  }
+  async function submitUserRevoke(form) {
+    const fd = new FormData(form);
+    const userId = Number(fd.get('user_id') || 0);
+    const u = userById(userId);
+    if (!u) throw new Error('Usuario no encontrado');
+    const btn = $('#userRevokeSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Revocando…'; }
+    try {
+      const res = await api('/api/users/revoke-sessions', { method: 'POST', body: { user_id: userId } });
+      if (state.user && userId === state.user.id) { closeModal(); showLogin('Sesiones revocadas. Ingresa de nuevo.'); return; }
+      noteAction(`Sesiones revocadas · @${u.username}`);
+      toast(`Se revocaron ${res.revoked} sesión${res.revoked === 1 ? '' : 'es'} de @${u.username}`);
+      closeModal();
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('refresh')}Revocar sesiones`; }
+      throw err;
+    }
+  }
+  function openChangePasswordModal() {
+    if (!state.user) return;
+    openModal(modalShell('Cambiar mi contraseña', `@${esc(state.user.username)} · ${esc(state.user.name)}`, `
+      <form data-form="change-password" id="changePasswordForm" autocomplete="off" novalidate>
+        <div class="field">
+          <label class="lbl" for="currentPass">Contraseña actual</label>
+          <input class="input" id="currentPass" name="current_password" type="password" maxlength="128" autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label class="lbl" for="newPass">Nueva contraseña</label>
+          <input class="input" id="newPass" name="new_password" type="password" maxlength="128" autocomplete="new-password" placeholder="Mínimo 8 caracteres">
+          <span class="form-hint">Al cambiarla se cerrarán tus otras sesiones. Esta sesión actual se mantiene.</span>
+        </div>
+        <div class="field">
+          <label class="lbl" for="newPass2">Confirmar nueva contraseña</label>
+          <input class="input" id="newPass2" name="new_password_confirm" type="password" maxlength="128" autocomplete="new-password">
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancelar</button>
+          <button class="btn btn-primary" id="changePasswordSubmit" type="submit">${icon('key')}Actualizar contraseña</button>
+        </div>
+      </form>
+    `));
+  }
+  async function submitChangePassword(form) {
+    const fd = new FormData(form);
+    const current = String(fd.get('current_password') || '');
+    const next = String(fd.get('new_password') || '');
+    const confirm = String(fd.get('new_password_confirm') || '');
+    const currentInput = $('#currentPass', form);
+    const nextInput = $('#newPass', form);
+    const confirmInput = $('#newPass2', form);
+    setInvalid(currentInput, false); setInvalid(nextInput, false); setInvalid(confirmInput, false);
+    if (!current) { setInvalid(currentInput, true); throw new Error('Escribe tu contraseña actual'); }
+    if (!validNewPassword(next)) { setInvalid(nextInput, true); throw new Error('La nueva contraseña debe tener entre 8 y 128 caracteres'); }
+    if (next === current) { setInvalid(nextInput, true); throw new Error('La nueva contraseña debe ser distinta a la actual'); }
+    if (next !== confirm) { setInvalid(confirmInput, true); throw new Error('Las contraseñas nuevas no coinciden'); }
+    const btn = $('#changePasswordSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Actualizando…'; }
+    try {
+      await api('/api/auth/change-password', { method: 'POST', body: { current_password: current, new_password: next } });
+      noteAction('Contraseña actualizada');
+      toast('Contraseña actualizada. Tus otras sesiones se cerraron.');
+      closeModal();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('key')}Actualizar contraseña`; }
+      throw err;
+    }
+  }
+
+  /* ---------- view: configuración ---------- */
+  RENDERERS.configuracion = async (token) => {
+    const s = await api('/api/settings');
+    if (token !== state.renderToken) return;
+    state.settings = {
+      grifo_name: s.grifo_name || 'El Grifo',
+      grifo_ruc: s.grifo_ruc || '',
+      grifo_address: s.grifo_address || '',
+    };
+    applySettings();
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Administración · identidad del negocio</p>
+          <h1>Configuración del <em>grifo</em></h1>
+          <p class="page-desc">Nombre, RUC y dirección se imprimen en cada ticket. Los cambios se aplican al instante en la interfaz y en las próximas ventas.</p>
+        </div>
+      </div>
+      <div class="settings-grid">
+        <section class="panel reveal" style="--i:1">
+          <div class="panel-head"><h2>Datos del negocio</h2><span class="hint">Ticket y cabecera</span></div>
+          <form data-form="settings" id="settingsForm" autocomplete="off" novalidate>
+            <div class="field">
+              <label class="lbl" for="settingsName">Nombre del grifo</label>
+              <input class="input" id="settingsName" name="grifo_name" type="text" maxlength="60" data-filter="businessName" value="${esc(state.settings.grifo_name)}" placeholder="Ej. Grifo San Martín" autocomplete="off">
+              <span class="form-hint">Entre 2 y 60 caracteres. Aparece en el menú, la cabecera y los tickets.</span>
+            </div>
+            <div class="field">
+              <label class="lbl" for="settingsRuc">RUC <span class="opt">· opcional</span></label>
+              <input class="input" id="settingsRuc" name="grifo_ruc" type="text" inputmode="numeric" maxlength="11" data-filter="document" value="${esc(state.settings.grifo_ruc)}" placeholder="11 dígitos" autocomplete="off">
+              <span class="form-hint">Si lo dejas vacío, el ticket no muestra RUC.</span>
+            </div>
+            <div class="field">
+              <label class="lbl" for="settingsAddress">Dirección <span class="opt">· opcional</span></label>
+              <input class="input" id="settingsAddress" name="grifo_address" type="text" maxlength="120" data-filter="address" value="${esc(state.settings.grifo_address)}" placeholder="Av. Principal 123, Lima" autocomplete="off">
+              <span class="form-hint">Máximo 120 caracteres. Se imprime debajo del RUC.</span>
+            </div>
+            <div class="modal-actions" style="justify-content:flex-start">
+              <button class="btn btn-primary" id="settingsSubmit" type="submit">${icon('check')}Guardar cambios</button>
+            </div>
+          </form>
+        </section>
+        <section class="panel reveal" style="--i:2">
+          <div class="panel-head"><h2>Vista previa del ticket</h2><span class="hint">Cabecera</span></div>
+          <div class="settings-ticket-preview">
+            <div class="ticket-sheet" id="settingsTicketPreview">${settingsTicketBrandHTML(state.settings, true)}</div>
+          </div>
+          <p class="form-hint settings-preview-note" id="settingsPreviewNote" role="status">Así se verá la cabecera de tus tickets.</p>
+        </section>
+      </div>
+    `);
+    updateSettingsPreview();
+  };
+  function updateSettingsPreview() {
+    const form = $('#settingsForm');
+    if (!form) return;
+    const nameInput = $('#settingsName', form);
+    const rucInput = $('#settingsRuc', form);
+    const addressInput = $('#settingsAddress', form);
+    const preview = $('#settingsTicketPreview');
+    const note = $('#settingsPreviewNote');
+    const btn = $('#settingsSubmit');
+    if (!nameInput || !rucInput || !addressInput) return;
+    const nameRaw = String(nameInput.value || '');
+    const name = nameRaw.trim();
+    const rucRaw = String(rucInput.value || '');
+    const ruc = rucRaw.trim();
+    const address = String(addressInput.value || '').trim();
+    const nameBad = !validGrifoName(name);
+    const rucBad = !validRuc(ruc);
+    const addressBad = address.length > 120;
+    setInvalid(nameInput, nameRaw.trim().length > 0 && nameBad);
+    setInvalid(rucInput, rucRaw.trim().length > 0 && rucBad);
+    setInvalid(addressInput, addressBad);
+    if (preview) preview.innerHTML = settingsTicketBrandHTML({ grifo_name: name || 'El Grifo', grifo_ruc: rucBad ? '' : ruc, grifo_address: addressBad ? '' : address }, true);
+    if (note) {
+      if (nameBad) note.textContent = 'El nombre debe tener entre 2 y 60 caracteres y al menos una letra.';
+      else if (rucBad) note.textContent = 'El RUC debe tener 11 dígitos o quedar vacío.';
+      else if (addressBad) note.textContent = 'La dirección es demasiado larga (máx. 120).';
+      else note.textContent = 'Así se verá la cabecera de tus tickets.';
+    }
+    if (btn) btn.disabled = nameBad || rucBad || addressBad;
+  }
+  async function submitSettings(form) {
+    const fd = new FormData(form);
+    const nameRaw = String(fd.get('grifo_name') || '');
+    const name = nameRaw.trim();
+    const ruc = String(fd.get('grifo_ruc') || '').trim();
+    const address = String(fd.get('grifo_address') || '').trim();
+    const nameInput = $('#settingsName', form);
+    const rucInput = $('#settingsRuc', form);
+    setInvalid(nameInput, false); setInvalid(rucInput, false);
+    if (!validGrifoName(name)) { setInvalid(nameInput, true); throw new Error('El nombre del grifo debe tener 2 a 60 caracteres y al menos una letra'); }
+    if (!validRuc(ruc)) { setInvalid(rucInput, true); throw new Error('El RUC debe tener 11 dígitos o quedar vacío'); }
+    if (address.length > 120) throw new Error('La dirección es demasiado larga (máx. 120)');
+    const btn = $('#settingsSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+    try {
+      const updated = await api('/api/settings', { method: 'POST', body: { grifo_name: name, grifo_ruc: ruc, grifo_address: address } });
+      state.settings = {
+        grifo_name: updated.grifo_name || 'El Grifo',
+        grifo_ruc: updated.grifo_ruc || '',
+        grifo_address: updated.grifo_address || '',
+      };
+      applySettings();
+      noteAction('Configuración actualizada');
+      toast('Configuración guardada');
+      await renderRoute();
+      refreshShell();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('check')}Guardar cambios`; }
+      throw err;
+    }
+  }
+
+  /* ---------- view: auditoría ---------- */
+  RENDERERS.auditoria = async (token) => {
+    const [logs, d] = await Promise.all([api('/api/audit'), api('/api/dashboard')]);
+    if (token !== state.renderToken) return;
+    state.audit = logs; state.dashboard = d;
+    renderShellShift();
+    const failed = logs.filter((l) => l.action === 'auth.login_failed').length;
+    const sensitive = logs.filter((l) => ['product.price', 'settings.update', 'user.create', 'user.update', 'user.password_reset', 'user.active', 'user.revoke_sessions', 'auth.password_change', 'backup.create'].includes(l.action)).length;
+    const last = logs.length ? logs[0] : null;
+    setView(`
+      <div class="page-head reveal" style="--i:0">
+        <div>
+          <p class="overline">Administración · trazabilidad</p>
+          <h1>Auditoría del <em>sistema</em></h1>
+          <p class="page-desc">Registro de accesos, ventas de caja, precios, respaldos y cambios administrativos. Se muestran los últimos 100 eventos.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" type="button" data-action="reload">${icon('refresh')}Actualizar</button>
+        </div>
+      </div>
+      <div class="kpis">
+        ${kpiHTML({ tone: 'red', tag: 'Eventos mostrados', ico: 'clock', value: `${logs.length}`, sub: 'Últimos 100 registros de auditoría' }, 1)}
+        ${kpiHTML({ tone: 'yellow', tag: 'Último evento', ico: 'bolt', value: last ? esc(fmtTime(last.created_at)) : '—', sub: last ? `${esc(auditLabel(last.action))} · ${esc(fmtDT(last.created_at))}` : 'Sin eventos registrados' }, 2)}
+        ${kpiHTML({ tone: 'pink', tag: 'Login fallidos', ico: 'lock', value: `${failed}`, sub: 'Intentos rechazados o bloqueados' }, 3)}
+        ${kpiHTML({ tone: 'lav', tag: 'Cambios sensibles', ico: 'alert', value: `${sensitive}`, sub: 'Precios, usuarios, configuración y respaldos' }, 4)}
+      </div>
+      <section class="panel reveal" style="--i:1">
+        <div class="panel-head"><h2>Registro de actividad</h2><span class="hint">${logs.length} evento${logs.length === 1 ? '' : 's'}</span></div>
+        ${logs.length ? `<div class="table-wrap table-wrap--scroll"><table class="data data-audit">
+          <thead><tr><th>Fecha y hora</th><th>Actor</th><th>Acción</th><th>Entidad</th><th>Detalle</th></tr></thead>
+          <tbody>${logs.map((l) => `<tr>
+            <td class="nowrap muted">${esc(fmtDT(l.created_at))}</td>
+            <td><strong>${esc(l.actor_username || '—')}</strong><span class="cell-sub">${l.actor_role ? esc(roleLabel(l.actor_role)) : 'Sin sesión'}</span></td>
+            <td><span class="tag tag--${auditTone(l.action)}">${esc(auditLabel(l.action))}</span></td>
+            <td class="nowrap muted">${esc(l.entity || '—')}${l.entity_id > 0 ? ` #${l.entity_id}` : ''}</td>
+            <td class="audit-detail">${esc(l.detail || '—')}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>` : emptyState('Sin actividad registrada', 'Las acciones importantes del sistema aparecerán aquí.', 'clock')}
+      </section>
+    `);
+  };
+
   /* ---------- assistant chat ---------- */
   function renderChat() {
     const c = state.chat;
@@ -2236,6 +2973,18 @@
         break;
       case 'export-csv': downloadReportCsv(); break;
       case 'backup-db': runBackup(); break;
+      case 'shortcuts-modal': openShortcutsModal(); break;
+      case 'reprint-sale': {
+        const sale = findSale(el.dataset.id);
+        if (!sale) { toast('No se encontró la venta para reimprimir', 'error'); break; }
+        openTicketModal(sale, { reprint: true });
+        break;
+      }
+      case 'change-password-modal': openChangePasswordModal(); break;
+      case 'user-modal': openUserModal(Number(el.dataset.id || 0)); break;
+      case 'user-password-modal': openUserPasswordModal(Number(el.dataset.id || 0)); break;
+      case 'user-active-modal': openUserActiveModal(Number(el.dataset.id || 0)); break;
+      case 'user-revoke-modal': openUserRevokeModal(Number(el.dataset.id || 0)); break;
       case 'sale-product': {
         const p = state.products.find((x) => x.id === Number(el.dataset.id));
         if (!p) break;
@@ -2369,6 +3118,7 @@
     if (t.closest('#customerForm')) { updateCustomerPreview(); return; }
     if (t.closest('#openShiftForm')) { updateOpenShiftPreview(); return; }
     if (t.closest('#closeShiftForm')) { onCloseShiftInput(t); return; }
+    if (t.closest('#settingsForm')) { updateSettingsPreview(); return; }
   }
 
   function onInput(e) {
@@ -2386,6 +3136,7 @@
     if (t.closest('#customerForm')) { updateCustomerPreview(); return; }
     if (t.closest('#openShiftForm')) { updateOpenShiftPreview(); return; }
     if (t.closest('#closeShiftForm')) { onCloseShiftInput(t); return; }
+    if (t.closest('#settingsForm')) { updateSettingsPreview(); return; }
   }
 
   async function onSubmit(e) {
@@ -2409,6 +3160,13 @@
       else if (kind === 'price') await submitPrice(form);
       else if (kind === 'open-shift') await submitOpenShift(form);
       else if (kind === 'close-shift') await submitCloseShift(form);
+      else if (kind === 'close-shift-confirm') await submitCloseShiftConfirm(form);
+      else if (kind === 'user') await submitUser(form);
+      else if (kind === 'user-password') await submitUserPassword(form);
+      else if (kind === 'user-active') await submitUserActive(form);
+      else if (kind === 'user-revoke') await submitUserRevoke(form);
+      else if (kind === 'change-password') await submitChangePassword(form);
+      else if (kind === 'settings') await submitSettings(form);
       else if (kind === 'customer') await submitCustomer(form);
       else if (kind === 'pay') await submitPay(form);
     } catch (err) {
@@ -2435,7 +3193,58 @@
       closeSidebar();
       return;
     }
-    if (e.key === 'Tab') trapTab(e);
+    if (e.key === 'Tab') { trapTab(e); return; }
+    const modalOpen = !!($('#modal-root') && $('#modal-root').children.length);
+    if (modalOpen || !state.user || state.route !== 'ventas' || document.body.classList.contains('is-locked')) return;
+    const key = e.key;
+    if (key === 'F1') {
+      e.preventDefault();
+      openShortcutsModal();
+      return;
+    }
+    const form = $('#saleForm');
+    if (!form) return;
+    if (key === 'F2') {
+      e.preventDefault();
+      refocusSaleEl('saleValue');
+      return;
+    }
+    if (key === 'F3') {
+      const cashField = $('#saleCashField');
+      if (cashField && !cashField.hidden) {
+        e.preventDefault();
+        refocusSaleEl('saleCash');
+      }
+      return;
+    }
+    if (key === 'F4') {
+      const methodEl = form.querySelector('input[name="payment_method"]:checked');
+      const current = methodEl ? methodEl.value : state.sale.payment_method;
+      const next = current === 'efectivo' ? 'tarjeta' : 'efectivo';
+      const radio = form.querySelector(`input[name="payment_method"][value="${next}"]`);
+      if (!radio) return;
+      e.preventDefault();
+      radio.checked = true;
+      state.sale.payment_method = next;
+      updateSalePreview();
+      return;
+    }
+    if (key === 'F6') {
+      const next = state.sale.mode === 'volumen' ? 'monto' : 'volumen';
+      const radio = form.querySelector(`input[name="sale_mode"][value="${next}"]`);
+      if (!radio) return;
+      e.preventDefault();
+      radio.checked = true;
+      applySaleMode(next);
+      return;
+    }
+    if (key === 'F9' || ((e.ctrlKey || e.metaKey) && key === 'Enter')) {
+      e.preventDefault();
+      const submit = $('#saleSubmit', form);
+      if (submit && !submit.disabled) {
+        try { form.requestSubmit(); } catch { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); }
+      }
+    }
   }
 
   async function init() {
