@@ -14,6 +14,7 @@ fn err_response(e: AppErr) -> http.Response needs { std.sys.Stdio } {
     match e {
         AppErr.BadRequest { message } => http.Response.error_json(400, "bad_request", message),
         AppErr.Unauthorized { message } => http.Response.error_json(401, "unauthorized", message),
+        AppErr.TooManyRequests { message } => http.Response.error_json(429, "too_many_requests", message),
         AppErr.Forbidden { message } => http.Response.error_json(403, "forbidden", message),
         AppErr.NotFound { message } => http.Response.error_json(404, "not_found", message),
         AppErr.Conflict { message } => http.Response.error_json(409, "conflict", message),
@@ -74,13 +75,15 @@ fn parse_ipv4(raw: str) -> Option<u32> {
     Option.Some(acc)
 }
 
-/// Rutas públicas: health y login. Operador despacha, consulta y abre/cierra caja.
-/// Solo admin: precios, clientes/cartera, reportes/CSV, usuarios y respaldos.
+/// Rutas públicas: health y login. Operador despacha, consulta, abre/cierra caja,
+/// lee la configuración del ticket y cambia su contraseña.
+/// Solo admin: precios, clientes/cartera, reportes/CSV, usuarios, auditoría,
+/// configuración y respaldos.
 pub fn role_allows(role: str, rid: u32) -> bool {
     match rid {
         29u32 | 30u32 => true,
-        5u32 | 6u32 | 7u32 | 8u32 | 9u32 | 10u32 | 11u32 | 13u32 | 14u32 | 19u32 => role == "operador" || role == "admin",
-        12u32 | 15u32 | 16u32 | 17u32 | 18u32 | 21u32 | 27u32 | 31u32 | 32u32 => role == "admin",
+        5u32 | 6u32 | 7u32 | 8u32 | 9u32 | 10u32 | 11u32 | 13u32 | 14u32 | 19u32 | 34u32 | 41u32 => role == "operador" || role == "admin",
+        12u32 | 15u32 | 16u32 | 17u32 | 18u32 | 21u32 | 27u32 | 31u32 | 32u32 | 33u32 | 35u32 | 36u32 | 37u32 | 38u32 | 39u32 | 40u32 => role == "admin",
         _ => false,
     }
 }
@@ -145,12 +148,14 @@ fn handle_api(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio 
             }
             body.user_id = user.id
             let shift = open_shift(body)?
+            log_audit(user.id, user.username, user.role, "shift.open", "shift", shift.id, "operador=${shift.operator} fondo=${fmt_soles(shift.opening_cash_cents)}")?
             std.sys.Stdio.eprintln("[grifo][turno] abierto id=${shift.id} operador=${shift.operator} usuario=${user.username}")
             http.Response.json(201, shift)
         },
         14u32 => {
             let body: CloseShiftRequest = parse_body<CloseShiftRequest>(req)?
             let shift = close_shift(body)?
+            log_audit(user.id, user.username, user.role, "shift.close", "shift", shift.id, "esperado=${fmt_soles(shift.expected_cash_cents)} contado=${fmt_soles(shift.closing_cash_cents)} diferencia=${fmt_soles(shift.difference_cents)}")?
             std.sys.Stdio.eprintln("[grifo][turno] cerrado id=${shift.id} diferencia_cents=${shift.difference_cents} usuario=${user.username}")
             http.Response.json(200, shift)
         },
@@ -170,7 +175,17 @@ fn handle_api(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio 
         },
         21u32 => {
             let body: PriceUpdate = parse_body<PriceUpdate>(req)?
-            http.Response.json(200, update_product_price(body)?)
+            let old_tag: str = "producto"
+            let old_price: i64 = 0i64
+            for p in list_products()? {
+                if p.id == body.product_id {
+                    old_tag = p.tag.clone()
+                    old_price = p.price_cents
+                }
+            }
+            let updated = update_product_price(body)?
+            log_audit(user.id, user.username, user.role, "product.price", "product", updated.id, "${updated.tag}: ${fmt_soles(old_price)} -> ${fmt_soles(updated.price_cents)}")?
+            http.Response.json(200, updated)
         },
         27u32 => {
             let csv: str = report_csv()?
@@ -180,16 +195,67 @@ fn handle_api(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio 
         }
         29u32 => {
             let closed = logout(token)?
+            log_audit(user.id, user.username, user.role, "auth.logout", "user", user.id, "cierre de sesión")?
             std.sys.Stdio.eprintln("[grifo][auth] logout usuario=${user.username}")
             http.Response.json(200, OkView { ok: closed })
         },
         30u32 => http.Response.json(200, user),
         31u32 => {
             let backup = backup_database()?
+            log_audit(user.id, user.username, user.role, "backup.create", "backup", 0i64, backup.file)?
             std.sys.Stdio.eprintln("[grifo][respaldo] archivo=${backup.file} usuario=${user.username}")
             http.Response.json(200, backup)
         },
         32u32 => http.Response.json(200, list_users()?),
+        33u32 => http.Response.json(200, list_audit(100i64)?),
+        34u32 => http.Response.json(200, get_settings()?),
+        35u32 => {
+            let body: SettingsView = parse_body<SettingsView>(req)?
+            let updated = update_settings(body)?
+            log_audit(user.id, user.username, user.role, "settings.update", "settings", 0i64, "nombre=${updated.grifo_name} ruc=${updated.grifo_ruc}")?
+            http.Response.json(200, updated)
+        },
+        36u32 => {
+            let body: NewUserRequest = parse_body<NewUserRequest>(req)?
+            let created = create_user(body)?
+            log_audit(user.id, user.username, user.role, "user.create", "user", created.id, "usuario=${created.username} rol=${created.role}")?
+            http.Response.json(201, created)
+        },
+        37u32 => {
+            let body: UpdateUserRequest = parse_body<UpdateUserRequest>(req)?
+            let target_id: i64 = body.user_id
+            let updated = update_user(body)?
+            log_audit(user.id, user.username, user.role, "user.update", "user", updated.id, "usuario=${updated.username} nombre=${updated.name} rol=${updated.role}")?
+            http.Response.json(200, updated)
+        },
+        38u32 => {
+            let body: PasswordResetRequest = parse_body<PasswordResetRequest>(req)?
+            let target_id: i64 = body.user_id
+            let done = reset_user_password(body)?
+            log_audit(user.id, user.username, user.role, "user.password_reset", "user", target_id, "contraseña restablecida")?
+            http.Response.json(200, done)
+        },
+        39u32 => {
+            let body: UserActiveRequest = parse_body<UserActiveRequest>(req)?
+            let target_id: i64 = body.user_id
+            let updated = set_user_active(user.id, body)?
+            let state: str = if updated.active == 1i64 { "activado" } else { "desactivado" }
+            log_audit(user.id, user.username, user.role, "user.active", "user", updated.id, "usuario=${updated.username} $state")?
+            http.Response.json(200, updated)
+        },
+        40u32 => {
+            let body: UserIdRequest = parse_body<UserIdRequest>(req)?
+            let target_id: i64 = body.user_id
+            let done = revoke_user_sessions(body)?
+            log_audit(user.id, user.username, user.role, "user.revoke_sessions", "user", target_id, "sesiones revocadas=${done.revoked}")?
+            http.Response.json(200, done)
+        },
+        41u32 => {
+            let body: ChangePasswordRequest = parse_body<ChangePasswordRequest>(req)?
+            let done = change_password(user.id, token, body)?
+            log_audit(user.id, user.username, user.role, "auth.password_change", "user", user.id, "contraseña actualizada")?
+            http.Response.json(200, done)
+        },
         _ => fail AppErr.NotFound { message: "Ruta no encontrada" },
     }
 }
@@ -239,6 +305,15 @@ layer GrifoApp: http.App needs { sql.Db, std.sys.Fs, std.sys.Stdio } {
         b.add(http.Method.Get, "/api/auth/me", 30u32)?
         b.add(http.Method.Post, "/api/admin/backup", 31u32)?
         b.add(http.Method.Get, "/api/users", 32u32)?
+        b.add(http.Method.Get, "/api/audit", 33u32)?
+        b.add(http.Method.Get, "/api/settings", 34u32)?
+        b.add(http.Method.Post, "/api/settings", 35u32)?
+        b.add(http.Method.Post, "/api/users", 36u32)?
+        b.add(http.Method.Post, "/api/users/update", 37u32)?
+        b.add(http.Method.Post, "/api/users/password", 38u32)?
+        b.add(http.Method.Post, "/api/users/active", 39u32)?
+        b.add(http.Method.Post, "/api/users/revoke-sessions", 40u32)?
+        b.add(http.Method.Post, "/api/auth/change-password", 41u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -300,6 +375,14 @@ pub fn main() fails { std.sys.IoError, sql.Error, http.RouteConflict } {
                     false
                 },
             }
+            let cleaned = try {
+                cleanup_expired_sessions()?
+            } catch {
+                _ => 0i64
+            }
+            if cleaned > 0i64 {
+                std.sys.Stdio.eprintln("[grifo] Sesiones vencidas eliminadas: $cleaned")
+            }
             let seeded: bool = seed_if_empty()?
             if seeded {
                 std.sys.Stdio.eprintln("[grifo] Base demo creada en $db_path")
@@ -310,6 +393,7 @@ pub fn main() fails { std.sys.IoError, sql.Error, http.RouteConflict } {
             if dirs_ok {
                 try {
                     let b = backup_database()?
+                    let _ = log_audit(0i64, "sistema", "sistema", "backup.create", "backup", 0i64, "respaldo inicial: ${b.file}")?
                     std.sys.Stdio.eprintln("[grifo] Respaldo inicial: ${b.file}")
                 } catch {
                     _ => std.sys.Stdio.eprintln("[grifo] Aviso: no se pudo crear respaldo inicial")

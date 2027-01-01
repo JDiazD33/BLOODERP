@@ -1,13 +1,15 @@
 namespace grifo
 
 pub const APP_VERSION: str = "0.2.0"
-pub const SCHEMA_VERSION: i64 = 3i64
+pub const SCHEMA_VERSION: i64 = 4i64
+pub const LARGE_DIFF_CENTS: i64 = 5000i64
 
 /// Error that maps cleanly to an HTTP JSON response.
 @derive(Show)
 pub enum AppErr {
     BadRequest { message: str },
     Unauthorized { message: str },
+    TooManyRequests { message: str },
     Forbidden { message: str },
     NotFound { message: str },
     Conflict { message: str },
@@ -70,6 +72,7 @@ pub struct SaleView {
     pub sale_mode: str,
     pub cash_received_cents: i64,
     pub change_cents: i64,
+    pub ticket_number: str,
     pub created_at: str,
 }
 
@@ -96,6 +99,71 @@ pub struct UserView {
     pub username: str,
     pub name: str,
     pub role: str,
+    pub active: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct AuditView {
+    pub id: i64,
+    pub created_at: str,
+    pub actor_username: str,
+    pub actor_role: str,
+    pub action: str,
+    pub entity: str,
+    pub entity_id: i64,
+    pub detail: str,
+}
+
+@derive(sql.Row, std.Json, Show, Eq)
+pub struct SettingsView {
+    pub grifo_name: str,
+    pub grifo_ruc: str,
+    pub grifo_address: str,
+}
+
+@derive(std.Json)
+pub struct NewUserRequest {
+    pub username: str,
+    pub name: str,
+    pub role: str,
+    pub password: str,
+}
+
+@derive(std.Json)
+pub struct UpdateUserRequest {
+    pub user_id: i64,
+    pub name: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct PasswordResetRequest {
+    pub user_id: i64,
+    pub password: str,
+}
+
+@derive(std.Json)
+pub struct UserActiveRequest {
+    pub user_id: i64,
+    pub active: i64,
+}
+
+@derive(std.Json)
+pub struct UserIdRequest {
+    pub user_id: i64,
+}
+
+@derive(std.Json)
+pub struct RevokeSessionsView {
+    pub ok: bool,
+    pub revoked: i64,
+}
+
+@derive(std.Json)
+pub struct ChangePasswordRequest {
+    pub current_password: str,
+    pub new_password: str,
 }
 
 @derive(std.Json)
@@ -253,6 +321,7 @@ pub struct OpenShiftRequest {
 pub struct CloseShiftRequest {
     pub closing_cash_cents: i64,
     pub cash_breakdown: str = "",
+    pub confirm_large_difference: i64 = 0i64,
 }
 
 @derive(std.Json)

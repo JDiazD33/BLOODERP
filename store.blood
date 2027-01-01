@@ -56,6 +56,21 @@ priv struct LongShiftProbe {
     pub is_long: i64,
 }
 
+@derive(sql.Row)
+priv struct TicketProbe {
+    pub ticket_number: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct UserActiveProbe {
+    pub active: i64,
+}
+
+@derive(sql.Row)
+priv struct UserCreatedProbe {
+    pub created_at: str,
+}
+
 pub fn init_schema() -> () needs { sql.Db } fails { sql.Error } {
     sql.exec_script("
 CREATE TABLE IF NOT EXISTS products(
@@ -139,6 +154,7 @@ CREATE TABLE IF NOT EXISTS sales(
     sale_mode TEXT NOT NULL DEFAULT 'volumen',
     cash_received_cents INTEGER NOT NULL DEFAULT 0,
     change_cents INTEGER NOT NULL DEFAULT 0,
+    ticket_number TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS refills(
@@ -153,12 +169,58 @@ CREATE TABLE IF NOT EXISTS refills(
 CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at);
 CREATE INDEX IF NOT EXISTS idx_sales_shift ON sales(shift_id);
 CREATE INDEX IF NOT EXISTS idx_sales_product ON sales(product_id);
+CREATE TABLE IF NOT EXISTS audit_log(
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    actor_id INTEGER NOT NULL DEFAULT 0,
+    actor_username TEXT NOT NULL DEFAULT '',
+    actor_role TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    entity TEXT NOT NULL DEFAULT '',
+    entity_id INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
+CREATE TABLE IF NOT EXISTS settings(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_attempts(
+    username TEXT PRIMARY KEY,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    first_failed_at TEXT NOT NULL DEFAULT '',
+    locked_until TEXT NOT NULL DEFAULT ''
+);
 ")?
     ensure_sales_columns()?
     ensure_pumps_columns()?
     ensure_shifts_columns()?
+    ensure_users_columns()?
     ensure_pumps()?
     record_schema_version()?
+}
+
+fn ensure_users_columns() -> () needs { sql.Db } fails { sql.Error } {
+    let has_active = try {
+        let _ = sql"SELECT active FROM users LIMIT 0".query_as<UserActiveProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_active {
+        sql.exec_script("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")?
+    }
+    let has_created = try {
+        let _ = sql"SELECT created_at FROM users LIMIT 0".query_as<UserCreatedProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_created {
+        sql.exec_script("ALTER TABLE users ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")?
+        let _ = sql"UPDATE users SET created_at = datetime('now') WHERE created_at = ''".exec()?
+    }
 }
 
 fn ensure_shifts_columns() -> () needs { sql.Db } fails { sql.Error } {
@@ -183,7 +245,7 @@ fn ensure_shifts_columns() -> () needs { sql.Db } fails { sql.Error } {
 }
 
 fn record_schema_version() -> () needs { sql.Db } fails { sql.Error } {
-    let version: str = "3"
+    let version: str = "4"
     let _ = sql"INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', $version)".exec()?
 }
 
@@ -251,6 +313,17 @@ fn ensure_sales_columns() -> () needs { sql.Db } fails { sql.Error } {
     if !has_change {
         sql.exec_script("ALTER TABLE sales ADD COLUMN change_cents INTEGER NOT NULL DEFAULT 0")?
     }
+    let has_ticket = try {
+        let _ = sql"SELECT ticket_number FROM sales LIMIT 0".query_as<TicketProbe>()?
+        true
+    } catch {
+        _ => false
+    }
+    if !has_ticket {
+        sql.exec_script("ALTER TABLE sales ADD COLUMN ticket_number TEXT NOT NULL DEFAULT ''")?
+    }
+    let _ = sql"UPDATE sales SET ticket_number = 'B001-' || printf('%06d', id) WHERE ticket_number = ''".exec()?
+    sql.exec_script("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_ticket ON sales(ticket_number) WHERE ticket_number != ''")?
 }
 
 fn seed_product(name: str, tag: str, category: str, unit: str, price_cents: i64, stock_centi: i64, capacity_centi: i64, min_stock_centi: i64, tank_code: str, color: str) -> () needs { sql.Db } fails { sql.Error } {
@@ -260,7 +333,9 @@ fn seed_product(name: str, tag: str, category: str, unit: str, price_cents: i64,
 fn seed_sale(shift_id: i64, product_id: i64, pump_id: i64, customer_id: i64, quantity_centi: i64, unit_price_cents: i64, payment_method: str, plate: str, day_mod: str, minute_mod: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let total_cents: i64 = unit_price_cents * quantity_centi / 100i64
     let row = sql"INSERT INTO sales(shift_id, product_id, pump_id, customer_id, quantity_centi, unit_price_cents, total_cents, payment_method, plate, created_at) VALUES($shift_id, $product_id, $pump_id, $customer_id, $quantity_centi, $unit_price_cents, $total_cents, $payment_method, $plate, datetime('now', $day_mod, $minute_mod)) RETURNING id".returning_one<IdRow>()?
-    row.id
+    let sale_id: i64 = row.id
+    let _ = sql"UPDATE sales SET ticket_number = 'B001-' || printf('%06d', id) WHERE id = $sale_id".exec()?
+    sale_id
 }
 
 fn seed_totals_for_shift(shift_id: i64, diff_cents: i64) -> () needs { sql.Db } fails { sql.Error } {
@@ -377,7 +452,7 @@ pub fn update_product_price(req: PriceUpdate) -> ProductView needs { sql.Db } fa
 pub fn list_sales(limit: i64) -> Vec<SaleView> needs { sql.Db } fails { AppErr } {
     let lim: i64 = if limit <= 0i64 { 40i64 } else { if limit > 200i64 { 200i64 } else { limit } }
     let rows = try {
-        sql"SELECT s.id AS id, s.shift_id AS shift_id, s.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, s.quantity_centi AS quantity_centi, s.unit_price_cents AS unit_price_cents, s.total_cents AS total_cents, s.payment_method AS payment_method, COALESCE(pu.name, 'Mostrador') AS pump_name, COALESCE(c.name, '') AS customer_name, s.plate AS plate, s.sale_mode AS sale_mode, s.cash_received_cents AS cash_received_cents, s.change_cents AS change_cents, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) AS created_at FROM sales s JOIN products p ON p.id = s.product_id LEFT JOIN pumps pu ON pu.id = s.pump_id LEFT JOIN customers c ON c.id = s.customer_id WHERE p.category = 'combustible' ORDER BY s.id DESC LIMIT $lim".query_as<SaleView>()?
+        sql"SELECT s.id AS id, s.shift_id AS shift_id, s.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, s.quantity_centi AS quantity_centi, s.unit_price_cents AS unit_price_cents, s.total_cents AS total_cents, s.payment_method AS payment_method, COALESCE(pu.name, 'Mostrador') AS pump_name, COALESCE(c.name, '') AS customer_name, s.plate AS plate, s.sale_mode AS sale_mode, s.cash_received_cents AS cash_received_cents, s.change_cents AS change_cents, s.ticket_number AS ticket_number, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) AS created_at FROM sales s JOIN products p ON p.id = s.product_id LEFT JOIN pumps pu ON pu.id = s.pump_id LEFT JOIN customers c ON c.id = s.customer_id WHERE p.category = 'combustible' ORDER BY s.id DESC LIMIT $lim".query_as<SaleView>()?
     } catch {
         e => fail map_db_error(e)
     }
@@ -386,14 +461,14 @@ pub fn list_sales(limit: i64) -> Vec<SaleView> needs { sql.Db } fails { AppErr }
 
 pub fn get_sale(id: i64) -> SaleView needs { sql.Db } fails { AppErr } {
     let row = try {
-        sql"SELECT s.id AS id, s.shift_id AS shift_id, s.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, s.quantity_centi AS quantity_centi, s.unit_price_cents AS unit_price_cents, s.total_cents AS total_cents, s.payment_method AS payment_method, COALESCE(pu.name, 'Mostrador') AS pump_name, COALESCE(c.name, '') AS customer_name, s.plate AS plate, s.sale_mode AS sale_mode, s.cash_received_cents AS cash_received_cents, s.change_cents AS change_cents, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) AS created_at FROM sales s JOIN products p ON p.id = s.product_id LEFT JOIN pumps pu ON pu.id = s.pump_id LEFT JOIN customers c ON c.id = s.customer_id WHERE s.id = $id AND p.category = 'combustible'".query_one<SaleView>()?
+        sql"SELECT s.id AS id, s.shift_id AS shift_id, s.product_id AS product_id, p.name AS product_name, p.tag AS product_tag, p.unit AS unit, s.quantity_centi AS quantity_centi, s.unit_price_cents AS unit_price_cents, s.total_cents AS total_cents, s.payment_method AS payment_method, COALESCE(pu.name, 'Mostrador') AS pump_name, COALESCE(c.name, '') AS customer_name, s.plate AS plate, s.sale_mode AS sale_mode, s.cash_received_cents AS cash_received_cents, s.change_cents AS change_cents, s.ticket_number AS ticket_number, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) AS created_at FROM sales s JOIN products p ON p.id = s.product_id LEFT JOIN pumps pu ON pu.id = s.pump_id LEFT JOIN customers c ON c.id = s.customer_id WHERE s.id = $id AND p.category = 'combustible'".query_one<SaleView>()?
     } catch {
         e => fail map_db_error(e)
     }
     row
 }
 
-fn fmt_soles(cents: i64) -> str {
+pub fn fmt_soles(cents: i64) -> str {
     let neg = cents < 0i64
     let abs: i64 = if neg { -cents } else { cents }
     let whole: i64 = abs / 100i64
@@ -571,7 +646,9 @@ pub fn create_sale(req: NewSale) -> SaleView needs { sql.Db } fails { AppErr } {
                 let _ = tx.exec(sql"UPDATE customers SET balance_cents = balance_cents + $total_cents WHERE id = $customer_id")?
             }
             let row = tx.returning_one<IdRow>(sql"INSERT INTO sales(shift_id, product_id, pump_id, customer_id, quantity_centi, unit_price_cents, total_cents, payment_method, plate, sale_mode, cash_received_cents, change_cents, created_at) VALUES($shift_id, $product_id, $pump_id, $customer_id, $quantity_centi, $unit_price_cents, $total_cents, $payment_text, $plate_text, $mode_text, $cash_received, $change, datetime('now')) RETURNING id")?
-            row.id
+            let new_id: i64 = row.id
+            let _ = tx.exec(sql"UPDATE sales SET ticket_number = 'B001-' || printf('%06d', id) WHERE id = $new_id")?
+            new_id
         })?
     } catch {
         e => fail map_db_error(e)
@@ -705,6 +782,10 @@ pub fn close_shift(req: CloseShiftRequest) -> ShiftView needs { sql.Db } fails {
     }
     let expected: i64 = shift.opening_cash_cents + totals.cash_cents
     let difference: i64 = req.closing_cash_cents - expected
+    let abs_difference: i64 = if difference < 0i64 { -difference } else { difference }
+    if abs_difference >= LARGE_DIFF_CENTS && req.confirm_large_difference == 0i64 {
+        fail AppErr.Conflict { message: "Diferencia de caja grande (${fmt_soles(abs_difference)}). Confirma el cierre para continuar." }
+    }
     try {
         let _ = sql"UPDATE shifts SET status = 'closed', closed_at = datetime('now'), closing_cash_cents = ${req.closing_cash_cents}, expected_cash_cents = $expected, difference_cents = $difference, total_sales_cents = ${totals.total_cents}, sales_count = ${totals.sales_count}, cash_breakdown = $breakdown WHERE id = ${shift.id}".exec()?
     } catch {
@@ -939,4 +1020,60 @@ pub fn report() -> ReportView needs { sql.Db } fails { AppErr } {
         total_volume_centi: totals.fuel_volume_centi,
         total_count: totals.count,
     }
+}
+
+pub fn get_settings() -> SettingsView needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT COALESCE((SELECT value FROM settings WHERE key = 'grifo_name'), 'El Grifo') AS grifo_name, COALESCE((SELECT value FROM settings WHERE key = 'grifo_ruc'), '') AS grifo_ruc, COALESCE((SELECT value FROM settings WHERE key = 'grifo_address'), '') AS grifo_address".query_one<SettingsView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    row
+}
+
+pub fn update_settings(req: SettingsView) -> SettingsView needs { sql.Db } fails { AppErr } {
+    let name: str = req.grifo_name.trim().clone()
+    let ruc: str = req.grifo_ruc.trim().clone()
+    let address: str = req.grifo_address.trim().clone()
+    if name.len() == 0u64 { fail AppErr.BadRequest { message: "El nombre del grifo es obligatorio" } }
+    if name.len() < 2u64 || !has_text_letter(name) { fail AppErr.BadRequest { message: "El nombre del grifo no es válido" } }
+    if name.len() > 60u64 { fail AppErr.BadRequest { message: "El nombre del grifo es demasiado largo (máx. 60)" } }
+    if ruc.len() > 0u64 {
+        if ruc.len() != 11u64 || !is_ascii_digits(ruc) {
+            fail AppErr.BadRequest { message: "El RUC debe tener 11 dígitos o quedar vacío" }
+        }
+    }
+    if address.len() > 120u64 { fail AppErr.BadRequest { message: "La dirección es demasiado larga (máx. 120)" } }
+    let name_text: str = name.clone()
+    let ruc_text: str = ruc.clone()
+    let address_text: str = address.clone()
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"INSERT OR REPLACE INTO settings(key, value) VALUES('grifo_name', $name_text)")?
+            let _ = tx.exec(sql"INSERT OR REPLACE INTO settings(key, value) VALUES('grifo_ruc', $ruc_text)")?
+            let _ = tx.exec(sql"INSERT OR REPLACE INTO settings(key, value) VALUES('grifo_address', $address_text)")?
+            1i64
+        })?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    get_settings()?
+}
+
+pub fn log_audit(actor_id: i64, actor_username: str, actor_role: str, action: str, entity: str, entity_id: i64, detail: str) -> () needs { sql.Db } fails { AppErr } {
+    try {
+        let _ = sql"INSERT INTO audit_log(created_at, actor_id, actor_username, actor_role, action, entity, entity_id, detail) VALUES(datetime('now'), $actor_id, $actor_username, $actor_role, $action, $entity, $entity_id, $detail)".exec()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+}
+
+pub fn list_audit(limit: i64) -> Vec<AuditView> needs { sql.Db } fails { AppErr } {
+    let lim: i64 = if limit <= 0i64 { 100i64 } else { if limit > 200i64 { 200i64 } else { limit } }
+    let rows = try {
+        sql"SELECT id, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at, actor_username, actor_role, action, entity, entity_id, detail FROM audit_log ORDER BY id DESC LIMIT $lim".query_as<AuditView>()?
+    } catch {
+        e => fail map_db_error(e)
+    }
+    rows
 }

@@ -4,12 +4,14 @@ namespace grifo
 // - Contraseñas: Argon2id (19 MiB, 2 pasadas, 1 hilo), salt aleatorio de 16 bytes.
 // - Sesiones: token aleatorio de 32 bytes (solo se guarda su SHA-256 en SQLite), 12 h.
 // - El rol vive en la tabla users, no en el navegador.
+// - Login con límite de intentos: 5 fallos en 15 min bloquean la cuenta 15 min.
 
 const HASH_MEM_KIB: u32 = 19456u32
 const HASH_ITER: u32 = 2u32
 const HASH_PAR: u32 = 1u32
 const HASH_OUT_LEN: u64 = 32u64
 const SESSION_HOURS: i64 = 12i64
+const MAX_LOGIN_FAILS: i64 = 5i64
 
 @derive(sql.Row)
 priv struct UserAuthRow {
@@ -19,6 +21,20 @@ priv struct UserAuthRow {
     pub role: str,
     pub password_salt: str,
     pub password_hash: str,
+    pub active: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct LoginLockProbe {
+    pub is_locked: i64,
+    pub is_expired: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct LoginAttemptRow {
+    pub failed_count: i64,
+    pub in_window: i64,
 }
 
 priv fn hash_password(password: str, salt_hex: str) -> str fails { AppErr } {
@@ -71,12 +87,75 @@ priv fn token_digest(token: str) -> str {
     std.enc.hex_str(digest)
 }
 
-priv fn seed_user(username: str, name: str, role: str, password: str) -> () needs { sql.Db } fails { AppErr } {
+priv fn new_salt() -> str needs { sql.Db } fails { AppErr } {
     let salt = try {
         sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
     } catch {
         e => fail map_db_error(e),
     }
+    salt
+}
+
+priv fn new_token() -> str needs { sql.Db } fails { AppErr } {
+    let token = try {
+        sql"SELECT lower(hex(randomblob(32)))".scalar<str>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    token
+}
+
+priv fn auth_has_letter(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if b >= 65u8 && b <= 90u8 { return true }
+        if b >= 97u8 && b <= 122u8 { return true }
+        if b >= 128u8 { return true }
+    }
+    false
+}
+
+priv fn auth_valid_username(u: str) -> bool {
+    if u.len() < 3u64 || u.len() > 24u64 { return false }
+    let first: u8 = std.text.byte(u, 0u64)
+    if first < 97u8 || first > 122u8 { return false }
+    for i in 1..u.len() {
+        let b: u8 = std.text.byte(u, i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn auth_valid_role(role: str) -> bool {
+    role == "admin" || role == "operador"
+}
+
+priv fn auth_validate_name(name: str) -> () fails { AppErr } {
+    if name.len() == 0u64 { fail AppErr.BadRequest { message: "El nombre es obligatorio" } }
+    if name.len() > 60u64 { fail AppErr.BadRequest { message: "El nombre es demasiado largo (máx. 60)" } }
+    if name.len() < 3u64 || !auth_has_letter(name) {
+        fail AppErr.BadRequest { message: "Nombre no válido (mínimo 3 letras)" }
+    }
+}
+
+priv fn auth_validate_role(role: str) -> () fails { AppErr } {
+    if !auth_valid_role(role) {
+        fail AppErr.BadRequest { message: "Rol no válido (usa admin u operador)" }
+    }
+}
+
+priv fn validate_new_password(password: str) -> () fails { AppErr } {
+    if password.len() < 8u64 {
+        fail AppErr.BadRequest { message: "La contraseña debe tener al menos 8 caracteres" }
+    }
+    if password.len() > 128u64 {
+        fail AppErr.BadRequest { message: "La contraseña es demasiado larga (máx. 128)" }
+    }
+}
+
+priv fn seed_user(username: str, name: str, role: str, password: str) -> () needs { sql.Db } fails { AppErr } {
+    let salt = new_salt()?
     let hash = hash_password(password, salt)?
     try {
         let _ = sql"INSERT INTO users(username, name, role, password_salt, password_hash, active, created_at) VALUES($username, $name, $role, $salt, $hash, 1, datetime('now'))".exec()?
@@ -99,37 +178,125 @@ pub fn ensure_default_users() -> bool needs { sql.Db } fails { AppErr } {
     true
 }
 
+/// Borra sesiones vencidas y sesiones de usuarios inactivos.
+pub fn cleanup_expired_sessions() -> i64 needs { sql.Db } fails { AppErr } {
+    let deleted = try {
+        sql"DELETE FROM sessions WHERE expires_at <= datetime('now') OR user_id IN (SELECT id FROM users WHERE active = 0)".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    deleted
+}
+
+priv fn login_blocked(username: str) -> bool needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT CASE WHEN locked_until != '' AND locked_until > datetime('now') THEN 1 ELSE 0 END AS is_locked, CASE WHEN locked_until != '' AND locked_until <= datetime('now') THEN 1 ELSE 0 END AS is_expired FROM login_attempts WHERE username = $username".query_opt<LoginLockProbe>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    match row {
+        .Some(r) => {
+            if r.is_locked == 1i64 { return true }
+            if r.is_expired == 1i64 {
+                try {
+                    let _ = sql"DELETE FROM login_attempts WHERE username = $username".exec()?
+                } catch {
+                    e => fail map_db_error(e),
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn record_login_failure(username: str) -> () needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT failed_count, CASE WHEN first_failed_at > datetime('now', '-15 minutes') THEN 1 ELSE 0 END AS in_window FROM login_attempts WHERE username = $username".query_opt<LoginAttemptRow>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    match row {
+        .Some(r) => {
+            if r.in_window == 1i64 {
+                let next_count: i64 = r.failed_count + 1i64
+                if next_count >= MAX_LOGIN_FAILS {
+                    try {
+                        let _ = sql"UPDATE login_attempts SET failed_count = $next_count, locked_until = datetime('now', '+15 minutes') WHERE username = $username".exec()?
+                    } catch {
+                        e => fail map_db_error(e),
+                    }
+                } else {
+                    try {
+                        let _ = sql"UPDATE login_attempts SET failed_count = $next_count WHERE username = $username".exec()?
+                    } catch {
+                        e => fail map_db_error(e),
+                    }
+                }
+            } else {
+                try {
+                    let _ = sql"UPDATE login_attempts SET failed_count = 1, first_failed_at = datetime('now'), locked_until = '' WHERE username = $username".exec()?
+                } catch {
+                    e => fail map_db_error(e),
+                }
+            }
+        },
+        .None => {
+            try {
+                let _ = sql"INSERT INTO login_attempts(username, failed_count, first_failed_at, locked_until) VALUES($username, 1, datetime('now'), '')".exec()?
+            } catch {
+                e => fail map_db_error(e),
+            }
+        },
+    }
+}
+
+priv fn clear_login_failures(username: str) -> () needs { sql.Db } fails { AppErr } {
+    try {
+        let _ = sql"DELETE FROM login_attempts WHERE username = $username".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+}
+
 pub fn login(req: LoginRequest) -> LoginResponse needs { sql.Db } fails { AppErr } {
     let username: str = std.text.ascii_lower_str(req.username.trim()).clone()
     if username.len() == 0u64 || req.password.len() == 0u64 {
         fail AppErr.BadRequest { message: "Escribe usuario y contraseña" }
     }
     if username.len() > 40u64 || req.password.len() > 128u64 {
+        log_audit(0i64, username, "", "auth.login_failed", "user", 0i64, "credenciales inválidas")?
         fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" }
+    }
+    let _ = cleanup_expired_sessions()?
+    if login_blocked(username)? {
+        log_audit(0i64, username, "", "auth.login_failed", "user", 0i64, "bloqueado por intentos fallidos")?
+        fail AppErr.TooManyRequests { message: "Demasiados intentos fallidos. Intenta de nuevo en 15 minutos." }
     }
     let row = try {
-        sql"SELECT id, username, name, role, password_salt, password_hash FROM users WHERE username = $username AND active = 1".query_opt<UserAuthRow>()?
+        sql"SELECT id, username, name, role, password_salt, password_hash, active, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM users WHERE username = $username AND active = 1".query_opt<UserAuthRow>()?
     } catch {
         e => fail map_db_error(e),
     }
-    let user = match row {
-        .Some(u) => u,
-        .None => fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" },
+    let user: UserAuthRow = match row {
+        .Some(u) => {
+            let ok = verify_password(req.password, u.password_salt, u.password_hash)?
+            if !ok {
+                record_login_failure(username)?
+                log_audit(0i64, username, "", "auth.login_failed", "user", u.id, "credenciales inválidas")?
+                fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" }
+            }
+            u
+        },
+        .None => {
+            record_login_failure(username)?
+            log_audit(0i64, username, "", "auth.login_failed", "user", 0i64, "credenciales inválidas")?
+            fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" }
+        },
     }
-    let ok = verify_password(req.password, user.password_salt, user.password_hash)?
-    if !ok {
-        fail AppErr.Unauthorized { message: "Usuario o contraseña incorrectos" }
-    }
-    let _ = try {
-        sql"DELETE FROM sessions WHERE expires_at <= datetime('now')".exec()?
-    } catch {
-        e => fail map_db_error(e),
-    }
-    let token = try {
-        sql"SELECT lower(hex(randomblob(32)))".scalar<str>()?
-    } catch {
-        e => fail map_db_error(e),
-    }
+    clear_login_failures(username)?
+    log_audit(user.id, user.username, user.role, "auth.login", "user", user.id, "ingreso correcto")?
+    let token = new_token()?
     let digest = token_digest(token)
     let user_id: i64 = user.id
     let expire_mod: str = "+12 hours"
@@ -146,20 +313,33 @@ pub fn login(req: LoginRequest) -> LoginResponse needs { sql.Db } fails { AppErr
     LoginResponse {
         token,
         expires_at,
-        user: UserView { id: user.id, username: user.username, name: user.name, role: user.role },
+        user: UserView {
+            id: user.id,
+            username: user.username,
+            name: user.name,
+            role: user.role,
+            active: user.active,
+            created_at: user.created_at,
+        },
     }
 }
 
-/// Devuelve el usuario dueño de un token vigente, o None si no existe/expiró.
+/// Devuelve el usuario dueño de un token vigente, o None si no existe/expirió.
 pub fn authenticate_token(token: str) -> Option<UserView> needs { sql.Db } fails { AppErr } {
     if token.len() < 32u64 || token.len() > 128u64 { return Option.None }
     let digest = token_digest(token)
     let row = try {
-        sql"SELECT u.id AS id, u.username AS username, u.name AS name, u.role AS role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $digest AND s.expires_at > datetime('now') AND u.active = 1".query_opt<UserView>()?
+        sql"SELECT u.id AS id, u.username AS username, u.name AS name, u.role AS role, u.active AS active, strftime('%Y-%m-%dT%H:%M:%SZ', u.created_at) AS created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $digest AND s.expires_at > datetime('now') AND u.active = 1".query_opt<UserView>()?
     } catch {
         e => fail map_db_error(e),
     }
-    row
+    match row {
+        .Some(u) => Option.Some(u),
+        .None => {
+            let _ = cleanup_expired_sessions()?
+            Option.None
+        },
+    }
 }
 
 pub fn logout(token: str) -> bool needs { sql.Db } fails { AppErr } {
@@ -174,9 +354,173 @@ pub fn logout(token: str) -> bool needs { sql.Db } fails { AppErr } {
 
 pub fn list_users() -> Vec<UserView> needs { sql.Db } fails { AppErr } {
     let rows = try {
-        sql"SELECT id, username, name, role FROM users WHERE active = 1 ORDER BY id".query_as<UserView>()?
+        sql"SELECT id, username, name, role, active, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM users ORDER BY active DESC, id".query_as<UserView>()?
     } catch {
         e => fail map_db_error(e),
     }
     rows
+}
+
+priv fn get_user_view(id: i64) -> UserView needs { sql.Db } fails { AppErr } {
+    let row = try {
+        sql"SELECT id, username, name, role, active, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM users WHERE id = $id".query_opt<UserView>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    match row {
+        .Some(u) => u,
+        .None => fail AppErr.NotFound { message: "Usuario no encontrado" },
+    }
+}
+
+priv fn count_active_admins() -> i64 needs { sql.Db } fails { AppErr } {
+    let count = try {
+        sql"SELECT count(*) FROM users WHERE role = 'admin' AND active = 1".scalar<i64>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    count
+}
+
+pub fn create_user(req: NewUserRequest) -> UserView needs { sql.Db } fails { AppErr } {
+    let username: str = std.text.ascii_lower_str(req.username.trim()).clone()
+    if username.len() == 0u64 { fail AppErr.BadRequest { message: "El usuario es obligatorio" } }
+    if !auth_valid_username(username) {
+        fail AppErr.BadRequest { message: "Usuario no válido (3 a 24 caracteres: letras minúsculas, números, . _ -)" }
+    }
+    let name: str = req.name.trim().clone()
+    auth_validate_name(name)?
+    let role: str = req.role.trim().clone()
+    auth_validate_role(role)?
+    validate_new_password(req.password)?
+    let existing = try {
+        sql"SELECT id FROM users WHERE username = $username".query_opt<IdRow>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    match existing {
+        .Some(_) => fail AppErr.Conflict { message: "Ese usuario ya existe" },
+        .None => (),
+    }
+    let salt = new_salt()?
+    let hash = hash_password(req.password, salt)?
+    let row = try {
+        sql"INSERT INTO users(username, name, role, password_salt, password_hash, active, created_at) VALUES($username, $name, $role, $salt, $hash, 1, datetime('now')) RETURNING id".returning_one<IdRow>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    get_user_view(row.id)?
+}
+
+pub fn update_user(req: UpdateUserRequest) -> UserView needs { sql.Db } fails { AppErr } {
+    let target = get_user_view(req.user_id)?
+    let name: str = req.name.trim().clone()
+    auth_validate_name(name)?
+    let role: str = req.role.trim().clone()
+    auth_validate_role(role)?
+    if target.role == "admin" && target.active == 1i64 && role != "admin" {
+        let admins = count_active_admins()?
+        if admins <= 1i64 {
+            fail AppErr.Conflict { message: "No puedes quitar el rol admin al último administrador activo" }
+        }
+    }
+    let uid: i64 = target.id
+    try {
+        let _ = sql"UPDATE users SET name = $name, role = $role WHERE id = $uid".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    get_user_view(uid)?
+}
+
+pub fn reset_user_password(req: PasswordResetRequest) -> OkView needs { sql.Db } fails { AppErr } {
+    let target = get_user_view(req.user_id)?
+    validate_new_password(req.password)?
+    let salt = new_salt()?
+    let hash = hash_password(req.password, salt)?
+    let uid: i64 = target.id
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"UPDATE users SET password_salt = $salt, password_hash = $hash WHERE id = $uid")?
+            let _ = tx.exec(sql"DELETE FROM sessions WHERE user_id = $uid")?
+            1i64
+        })?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    OkView { ok: true }
+}
+
+pub fn set_user_active(actor_id: i64, req: UserActiveRequest) -> UserView needs { sql.Db } fails { AppErr } {
+    if req.active != 0i64 && req.active != 1i64 {
+        fail AppErr.BadRequest { message: "Estado de usuario no válido" }
+    }
+    let target = get_user_view(req.user_id)?
+    let active_value: i64 = req.active
+    if active_value == 0i64 {
+        if target.id == actor_id {
+            fail AppErr.Conflict { message: "No puedes desactivar tu propia cuenta" }
+        }
+        if target.role == "admin" && target.active == 1i64 {
+            let admins = count_active_admins()?
+            if admins <= 1i64 {
+                fail AppErr.Conflict { message: "No puedes desactivar al último administrador activo" }
+            }
+        }
+    }
+    let uid: i64 = target.id
+    try {
+        let _ = sql"UPDATE users SET active = $active_value WHERE id = $uid".exec()?
+        if active_value == 0i64 {
+            let _ = sql"DELETE FROM sessions WHERE user_id = $uid".exec()?
+        }
+    } catch {
+        e => fail map_db_error(e),
+    }
+    get_user_view(uid)?
+}
+
+pub fn revoke_user_sessions(req: UserIdRequest) -> RevokeSessionsView needs { sql.Db } fails { AppErr } {
+    let target = get_user_view(req.user_id)?
+    let uid: i64 = target.id
+    let revoked = try {
+        sql"DELETE FROM sessions WHERE user_id = $uid".exec()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    RevokeSessionsView { ok: true, revoked }
+}
+
+pub fn change_password(uid: i64, current_token: str, req: ChangePasswordRequest) -> OkView needs { sql.Db } fails { AppErr } {
+    validate_new_password(req.new_password)?
+    let row = try {
+        sql"SELECT id, username, name, role, password_salt, password_hash, active, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at FROM users WHERE id = $uid AND active = 1".query_opt<UserAuthRow>()?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    let user: UserAuthRow = match row {
+        .Some(u) => u,
+        .None => fail AppErr.NotFound { message: "Usuario no encontrado" },
+    }
+    let current_ok = verify_password(req.current_password, user.password_salt, user.password_hash)?
+    if !current_ok {
+        fail AppErr.BadRequest { message: "La contraseña actual no es correcta" }
+    }
+    let repeated = verify_password(req.new_password, user.password_salt, user.password_hash)?
+    if repeated {
+        fail AppErr.BadRequest { message: "La nueva contraseña debe ser distinta a la actual" }
+    }
+    let salt = new_salt()?
+    let hash = hash_password(req.new_password, salt)?
+    let keep_digest = token_digest(current_token)
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"UPDATE users SET password_salt = $salt, password_hash = $hash WHERE id = $uid")?
+            let _ = tx.exec(sql"DELETE FROM sessions WHERE user_id = $uid AND token_hash != $keep_digest")?
+            1i64
+        })?
+    } catch {
+        e => fail map_db_error(e),
+    }
+    OkView { ok: true }
 }

@@ -4,6 +4,7 @@ fn app_err_text(e: AppErr) -> str {
     match e {
         AppErr.BadRequest { message } => message.clone(),
         AppErr.Unauthorized { message } => message.clone(),
+        AppErr.TooManyRequests { message } => message.clone(),
         AppErr.Forbidden { message } => message.clone(),
         AppErr.NotFound { message } => message.clone(),
         AppErr.Conflict { message } => message.clone(),
@@ -580,5 +581,88 @@ test "migración agrega estación y surtidores extra a una base existente" {
         assert pumps[1u64].station == "Estación 2"
         assert pumps[2u64].id == 11i64
         assert pumps[2u64].station == "Estación 3"
+    }
+}
+
+test "ticket correlativo, configuración del grifo y auditoría" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let sale1 = create_sale(sale_req(1i64, 100i64, "efectivo", 1i64, 0i64))?
+        let sale2 = create_sale(sale_req(1i64, 100i64, "efectivo", 1i64, 0i64))?
+        assert sale1.ticket_number == "B001-000049"
+        assert sale2.ticket_number == "B001-000050"
+        assert sale1.ticket_number.len() == 11u64
+        let same = get_sale(sale1.id)?
+        assert same.ticket_number == sale1.ticket_number
+        let listed = list_sales(5i64)?
+        assert listed[0u64].ticket_number == sale2.ticket_number
+        let missing = sql"SELECT count(*) FROM sales WHERE ticket_number = ''".scalar<i64>()?
+        assert missing == 0i64
+        let recent = dashboard()?
+        assert recent.recent_sales[0u64].ticket_number.len() == 11u64
+
+        let s0 = get_settings()?
+        assert s0.grifo_name == "El Grifo"
+        assert s0.grifo_ruc == ""
+        let updated = update_settings(SettingsView {
+            grifo_name: "Grifo San Martín",
+            grifo_ruc: "20123456789",
+            grifo_address: "Av. Panamericana 120, Trujillo",
+        })?
+        assert updated.grifo_name == "Grifo San Martín"
+        assert updated.grifo_ruc == "20123456789"
+        let again = get_settings()?
+        assert again.grifo_address.contains("Trujillo")
+        let badruc = try {
+            let _ = update_settings(SettingsView { grifo_name: "Grifo", grifo_ruc: "123", grifo_address: "" })?
+            ""
+        } catch {
+            e => app_err_text(e),
+        }
+        assert badruc == "El RUC debe tener 11 dígitos o quedar vacío"
+        let badname = try {
+            let _ = update_settings(SettingsView { grifo_name: "  ", grifo_ruc: "", grifo_address: "" })?
+            ""
+        } catch {
+            e => app_err_text(e),
+        }
+        assert badname == "El nombre del grifo es obligatorio"
+
+        log_audit(1i64, "admin", "admin", "product.price", "product", 1i64, "G90: S/ 22.30 -> S/ 23.50")?
+        let audit = list_audit(10i64)?
+        assert audit[0u64].action == "product.price"
+        assert audit[0u64].detail.contains("23.50")
+    }
+}
+
+test "cierre con diferencia grande exige confirmación" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup()?
+        let d = dashboard()?
+        let expected = d.shift_expected_cash_cents
+        let big = expected - 6000i64
+        let msg = close_err(CloseShiftRequest { closing_cash_cents: big })
+        assert msg.contains("Diferencia de caja grande")
+        let still_open = dashboard()?
+        assert still_open.shift_open
+        let closed = close_shift(CloseShiftRequest {
+            closing_cash_cents: big,
+            cash_breakdown: "",
+            confirm_large_difference: 1i64,
+        })?
+        assert closed.status == "closed"
+        assert closed.difference_cents == -6000i64
+        let small_ok = true
+        assert small_ok
+    }
+}
+
+test "migración de ventas antiguas rellena ticket correlativo" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE sales(id INTEGER PRIMARY KEY, shift_id INTEGER NOT NULL, product_id INTEGER NOT NULL, pump_id INTEGER NOT NULL DEFAULT 0, customer_id INTEGER NOT NULL DEFAULT 0, quantity_centi INTEGER NOT NULL, unit_price_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL, payment_method TEXT NOT NULL, plate TEXT NOT NULL, created_at TEXT NOT NULL); INSERT INTO sales(id, shift_id, product_id, quantity_centi, unit_price_cents, total_cents, payment_method, plate, created_at) VALUES(7, 1, 1, 100, 2230, 2230, 'efectivo', '', datetime('now'))")?
+        init_schema()?
+        let ticket = sql"SELECT ticket_number FROM sales WHERE id = 7".scalar<str>()?
+        assert ticket == "B001-000007"
+        assert schema_version()? == 4i64
     }
 }

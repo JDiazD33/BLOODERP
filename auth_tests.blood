@@ -4,6 +4,7 @@ priv fn err_text(e: AppErr) -> str {
     match e {
         AppErr.BadRequest { message } => message.clone(),
         AppErr.Unauthorized { message } => message.clone(),
+        AppErr.TooManyRequests { message } => message.clone(),
         AppErr.Forbidden { message } => message.clone(),
         AppErr.NotFound { message } => message.clone(),
         AppErr.Conflict { message } => message.clone(),
@@ -81,7 +82,7 @@ test "ops: migración de turnos, desglose de caja y csv" {
         sql.exec_script("CREATE TABLE shifts(id INTEGER PRIMARY KEY, operator TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '', opening_cash_cents INTEGER NOT NULL, closing_cash_cents INTEGER NOT NULL DEFAULT 0, expected_cash_cents INTEGER NOT NULL DEFAULT 0, difference_cents INTEGER NOT NULL DEFAULT 0, total_sales_cents INTEGER NOT NULL DEFAULT 0, sales_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL); INSERT INTO shifts(operator, opened_at, opening_cash_cents, status) VALUES('Ana Torres', datetime('now'), 10000, 'open')")?
         init_schema()?
         let schema = schema_version()?
-        assert schema == 3i64
+        assert schema == 4i64
         let open = get_open_shift()?
         match open {
             .Some(s) => {
@@ -111,4 +112,177 @@ test "ops: migración de turnos, desglose de caja y csv" {
         assert d.shift_long == false
         assert d.shift_open
     }
+}
+
+test "auth: gestión de usuarios, contraseña, desactivación y revocación" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = ensure_default_users()?
+        let admin = login(LoginRequest { username: "admin", password: "admin123" })?
+        let admin_id: i64 = admin.user.id
+        let created = create_user(NewUserRequest {
+            username: "Pedro",
+            name: "Pedro Ruiz",
+            role: "operador",
+            password: "clave1234",
+        })?
+        assert created.username == "pedro"
+        assert created.active == 1i64
+        assert created.created_at.len() > 0u64
+        assert created.role == "operador"
+        let dup = try {
+            let _ = create_user(NewUserRequest { username: "pedro", name: "Otro", role: "operador", password: "clave1234" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert dup == "Ese usuario ya existe"
+        let short = try {
+            let _ = create_user(NewUserRequest { username: "corto", name: "Corto", role: "operador", password: "123" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert short == "La contraseña debe tener al menos 8 caracteres"
+        let badrole = try {
+            let _ = create_user(NewUserRequest { username: "otro", name: "Otro", role: "root", password: "clave1234" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert badrole == "Rol no válido (usa admin u operador)"
+
+        let p1 = login(LoginRequest { username: "pedro", password: "clave1234" })?
+        let p2 = login(LoginRequest { username: "pedro", password: "clave1234" })?
+        let updated = update_user(UpdateUserRequest { user_id: created.id, name: "Pedro Ruiz Díaz", role: "admin" })?
+        assert updated.name == "Pedro Ruiz Díaz"
+        assert updated.role == "admin"
+
+        let reset = reset_user_password(PasswordResetRequest { user_id: created.id, password: "nueva1234" })?
+        assert reset.ok
+        assert authenticate_token(p1.token)? == Option.None
+        assert authenticate_token(p2.token)? == Option.None
+        let oldfail = try {
+            let _ = login(LoginRequest { username: "pedro", password: "clave1234" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert oldfail == "Usuario o contraseña incorrectos"
+        let p3 = login(LoginRequest { username: "pedro", password: "nueva1234" })?
+        assert p3.user.role == "admin"
+
+        let off = set_user_active(admin_id, UserActiveRequest { user_id: created.id, active: 0i64 })?
+        assert off.active == 0i64
+        assert authenticate_token(p3.token)? == Option.None
+        let inactive_login = try {
+            let _ = login(LoginRequest { username: "pedro", password: "nueva1234" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert inactive_login == "Usuario o contraseña incorrectos"
+        let users = list_users()?
+        assert users.len() == 4u64
+        let found_inactive: bool = false
+        for u in users {
+            if u.username == "pedro" && u.active == 0i64 { found_inactive = true }
+        }
+        assert found_inactive
+
+        let on = set_user_active(admin_id, UserActiveRequest { user_id: created.id, active: 1i64 })?
+        assert on.active == 1i64
+        let p4 = login(LoginRequest { username: "pedro", password: "nueva1234" })?
+        let revoked = revoke_user_sessions(UserIdRequest { user_id: created.id })?
+        assert revoked.revoked >= 1i64
+        assert authenticate_token(p4.token)? == Option.None
+
+        let selfoff = try {
+            let _ = set_user_active(admin_id, UserActiveRequest { user_id: admin_id, active: 0i64 })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert selfoff == "No puedes desactivar tu propia cuenta"
+        let _ = update_user(UpdateUserRequest { user_id: created.id, name: "Pedro Ruiz", role: "operador" })?
+        let lastadmin = try {
+            let _ = update_user(UpdateUserRequest { user_id: admin_id, name: "Administrador", role: "operador" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert lastadmin == "No puedes quitar el rol admin al último administrador activo"
+
+        let p5 = login(LoginRequest { username: "pedro", password: "nueva1234" })?
+        let badcur = try {
+            let _ = change_password(created.id, p5.token, ChangePasswordRequest { current_password: "mala", new_password: "otra12345" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert badcur == "La contraseña actual no es correcta"
+        let p6 = login(LoginRequest { username: "pedro", password: "nueva1234" })?
+        let changed = change_password(created.id, p5.token, ChangePasswordRequest { current_password: "nueva1234", new_password: "final12345" })?
+        assert changed.ok
+        assert authenticate_token(p5.token)? is .Some(_)
+        assert authenticate_token(p6.token)? == Option.None
+        let pf = login(LoginRequest { username: "pedro", password: "final12345" })?
+        assert pf.user.username == "pedro"
+    }
+}
+
+test "auth: límite de intentos, auditoría y limpieza de sesiones" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = ensure_default_users()?
+        for _i in 0..5u64 {
+            let msg = try {
+                let _ = login(LoginRequest { username: "ana", password: "mala" })?
+                ""
+            } catch {
+                e => err_text(e),
+            }
+            assert msg == "Usuario o contraseña incorrectos"
+        }
+        let locked = try {
+            let _ = login(LoginRequest { username: "ana", password: "operador123" })?
+            ""
+        } catch {
+            e => err_text(e),
+        }
+        assert locked.contains("Demasiados intentos fallidos")
+        let blocked = auth_login_blocked_test()?
+        assert blocked
+        let _ = sql"UPDATE login_attempts SET locked_until = datetime('now', '-1 minutes') WHERE username = 'ana'".exec()?
+        let ok = login(LoginRequest { username: "ana", password: "operador123" })?
+        assert ok.user.role == "operador"
+        let left = sql"SELECT count(*) FROM login_attempts WHERE username = 'ana'".scalar<i64>()?
+        assert left == 0i64
+
+        let uid: i64 = ok.user.id
+        let _ = sql"INSERT INTO sessions(user_id, token_hash, created_at, expires_at) VALUES($uid, 'vencida', datetime('now', '-2 days'), datetime('now', '-1 days'))".exec()?
+        let cleaned = cleanup_expired_sessions()?
+        assert cleaned >= 1i64
+        let expired_left = sql"SELECT count(*) FROM sessions WHERE token_hash = 'vencida'".scalar<i64>()?
+        assert expired_left == 0i64
+
+        let audit = list_audit(100i64)?
+        assert audit.len() >= 7u64
+        let saw_login: bool = false
+        let saw_fail: bool = false
+        for a in audit {
+            if a.action == "auth.login" && a.actor_username == "ana" { saw_login = true }
+            if a.action == "auth.login_failed" && a.actor_username == "ana" { saw_fail = true }
+        }
+        assert saw_login
+        assert saw_fail
+        log_audit(ok.user.id, ok.user.username, ok.user.role, "test.action", "test", 1i64, "prueba")?
+        let newest = list_audit(1i64)?
+        assert newest[0u64].action == "test.action"
+    }
+}
+
+fn auth_login_blocked_test() -> bool needs { sql.Db } fails { sql.Error } {
+    let count = sql"SELECT count(*) FROM login_attempts WHERE username = 'ana' AND locked_until > datetime('now')".scalar<i64>()?
+    count == 1i64
 }
