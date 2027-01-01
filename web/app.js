@@ -2464,12 +2464,12 @@
           <span class="form-hint">${editing ? 'El nombre de usuario no se puede cambiar.' : '3 a 24 caracteres: minúsculas, números, punto, guion o guion bajo.'}</span>
         </div>
         <div class="field">
-          <label class="lbl" for="userName">Nombre completo</label>
-          <input class="input" id="userName" name="name" type="text" maxlength="60" data-filter="name" value="${editing ? esc(u.name) : ''}" placeholder="Ej. Carlos Ramírez" autocomplete="off">
+          <label class="lbl" for="userFullName">Nombre completo</label>
+          <input class="input" id="userFullName" name="name" type="text" maxlength="60" data-filter="name" value="${editing ? esc(u.name) : ''}" placeholder="Ej. Carlos Ramírez" autocomplete="off">
         </div>
         <div class="field">
-          <label class="lbl" for="userRole">Rol</label>
-          <select class="input" id="userRole" name="role">
+          <label class="lbl" for="userRoleSelect">Rol</label>
+          <select class="input" id="userRoleSelect" name="role">
             <option value="operador"${(!editing || u.role === 'operador') ? ' selected' : ''}>Operador · ventas y tanques</option>
             <option value="admin"${(editing && u.role === 'admin') ? ' selected' : ''}>Administrador · acceso total</option>
           </select>
@@ -2493,7 +2493,7 @@
     const nameRaw = String(fd.get('name') || '');
     const name = nameRaw.trim();
     const role = String(fd.get('role') || '');
-    const nameInput = $('#userName', form);
+    const nameInput = $('#userFullName', form);
     setInvalid(nameInput, false);
     if (!validUserFullName(name)) { setInvalid(nameInput, true); throw new Error('Nombre completo no válido (3 a 60 caracteres con letras)'); }
     if (role !== 'admin' && role !== 'operador') throw new Error('Elige un rol válido');
